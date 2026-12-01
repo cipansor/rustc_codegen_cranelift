@@ -1,17 +1,17 @@
 #!/bin/sh
 # Populate vendor/ from crates.io.
 #
-# vendor/ is NOT checked in, and the build does not use it on its own: Cargo
-# takes cranelift from crates.io exactly like upstream cg_clif, so the LICM and
-# vectorizer passes only exist when `[patch.crates-io]` points at the patched
-# copies. Run both scripts and add the patch section by hand:
+# vendor/ is NOT checked in and is empty in a fresh checkout, so Cargo takes
+# cranelift from crates.io exactly like upstream cg_clif and the patch-only LICM
+# and vectorizer passes are absent. To build with them:
 #
 #     ./patches/fetch-vendor.sh
 #     ./patches/apply-vendor.sh
-#     # then in Cargo.toml:
-#     # [patch.crates-io]
-#     # cranelift-codegen = { path = "vendor/cranelift-codegen" }
-#     # cranelift-object = { path = "vendor/cranelift-object" }
+#     ./y.sh build
+#
+# `build_backend` passes `--config patch.crates-io.<crate>.path=vendor/<crate>`
+# for every vendored crate it finds, so the patched copies are used from then
+# on; delete vendor/ to go back to the registry sources.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")

@@ -43,6 +43,19 @@ pub(crate) fn build_backend(
 
     cmd.arg("--release");
 
+    // Use the patched cranelift when `patches/fetch-vendor.sh` and
+    // `patches/apply-vendor.sh` have populated `vendor/`. The LICM and
+    // vectorizer passes live in those copies, and a Cargo.toml cannot name a
+    // path that may not exist, so the patch section is passed on the command
+    // line instead.
+    for name in ["cranelift-codegen", "cranelift-object", "regalloc2"] {
+        let path = dirs.source_dir.join("vendor").join(name);
+        if path.is_dir() {
+            cmd.arg("--config")
+                .arg(format!("patch.crates-io.{name}.path=\"{}\"", path.display()));
+        }
+    }
+
     eprintln!("[BUILD] rustc_codegen_cranelift");
     crate::utils::spawn_and_wait(cmd);
 

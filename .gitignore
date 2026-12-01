@@ -8,6 +8,7 @@
 # Downloaded by certain scripts
 /rust
 /git-fixed-subtree.sh
+/vendor
 
 # Various things that can be created during development
 *.rlib
