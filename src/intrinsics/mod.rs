@@ -287,7 +287,7 @@ fn fconst(fx: &mut FunctionCx<'_, '_, '_>, clif_ty: Type, v: f64) -> Value {
 /// magnitude test and pass through unchanged, which is what truncation returns
 /// for them.
 fn trunc_via_int(fx: &mut FunctionCx<'_, '_, '_>, x: Value, clif_ty: Type, bits: u32) -> Value {
-    if std::env::var_os("CLIF_NO_TRUNC_INT").is_some() {
+    if !crate::tunables::trunc_int_enabled() {
         return fx.bcx.ins().trunc(x);
     }
     let int_ty = if bits == 52 { types::I64 } else { types::I32 };
@@ -436,16 +436,14 @@ fn codegen_regular_intrinsic_call<'tcx>(
             // up as a ~10x slowdown in sort-heavy code. When the byte count is a
             // small compile-time constant, inline it as load/store pairs.
             let non_overlapping = intrinsic == sym::copy_nonoverlapping;
-            match crate::unroll::const_of(&fx.bcx.func, count)
+            match crate::passes::util::iconst_bits(&fx.bcx.func, count)
                 .and_then(|c| c.checked_mul(elem_size))
             {
                 Some(bytes) if bytes != 0 && bytes <= 8 * 8 => {
                     crate::common::emit_const_copy(fx, dst, src, bytes, non_overlapping);
                 }
                 // FIXME emit_small_memmove
-                _ if non_overlapping => {
-                    fx.bcx.call_memcpy(fx.target_config, dst, src, byte_amount)
-                }
+                _ if non_overlapping => fx.bcx.call_memcpy(fx.target_config, dst, src, byte_amount),
                 _ => fx.bcx.call_memmove(fx.target_config, dst, src, byte_amount),
             }
         }
@@ -726,9 +724,7 @@ fn codegen_regular_intrinsic_call<'tcx>(
                     Some(crate::common::scalar_to_clif_type(fx.tcx, scalar))
                 }
                 BackendRepr::SimdVector { element, count } => Some(
-                    crate::common::scalar_to_clif_type(fx.tcx, element)
-                        .by(count.as_u32())
-                        .unwrap(),
+                    crate::common::scalar_to_clif_type(fx.tcx, element).by(count.as_u32()).unwrap(),
                 ),
                 _ => None,
             };
@@ -736,10 +732,7 @@ fn codegen_regular_intrinsic_call<'tcx>(
             let val = match clif_ty {
                 // The x64 backend only lowers vector loads up to 128 bits.
                 Some(ty) if size <= 16 => {
-                    let v = fx
-                        .bcx
-                        .ins()
-                        .load(ty, MemFlagsData::new(), ptr_val, Offset32::new(0));
+                    let v = fx.bcx.ins().load(ty, MemFlagsData::new(), ptr_val, Offset32::new(0));
                     CValue::by_val(v, inner_layout)
                 }
                 // Wider values (e.g. `__m256i`) have no single load: read them
@@ -775,9 +768,11 @@ fn codegen_regular_intrinsic_call<'tcx>(
                         if chunks <= UNROLLED_MAX {
                             for k in 0..chunks {
                                 let off = (k * chunk) as i32;
-                                let v = Pointer::new(ptr_val)
-                                    .offset(fx, Offset32::new(off))
-                                    .load(fx, ty, MemFlagsData::new());
+                                let v = Pointer::new(ptr_val).offset(fx, Offset32::new(off)).load(
+                                    fx,
+                                    ty,
+                                    MemFlagsData::new(),
+                                );
                                 slot.offset_i64(fx, k * chunk).store(
                                     fx,
                                     v,
@@ -792,12 +787,10 @@ fn codegen_regular_intrinsic_call<'tcx>(
                             fx.bcx.ins().jump(body, &[zero.into()]);
                             fx.bcx.switch_to_block(body);
                             let i = fx.bcx.append_block_param(body, types::I64);
-                            let off = fx.bcx.ins().imul_imm(i, chunk);
+                            let off = fx.bcx.ins().imul_imm_s(i, chunk);
                             let src = fx.bcx.ins().iadd(ptr_val, off);
                             let v =
-                                fx.bcx
-                                    .ins()
-                                    .load(ty, MemFlagsData::new(), src, Offset32::new(0));
+                                fx.bcx.ins().load(ty, MemFlagsData::new(), src, Offset32::new(0));
                             let dst = fx.bcx.ins().iadd(dst_base, off);
                             fx.bcx.ins().store(
                                 MemFlagsData::new().with_notrap(),
@@ -805,7 +798,7 @@ fn codegen_regular_intrinsic_call<'tcx>(
                                 dst,
                                 Offset32::new(0),
                             );
-                            let next = fx.bcx.ins().iadd_imm(i, 1);
+                            let next = fx.bcx.ins().iadd_imm_s(i, 1);
                             let more =
                                 fx.bcx.ins().icmp_imm_s(IntCC::UnsignedLessThan, next, chunks);
                             fx.bcx.ins().brif(more, body, &[next.into()], exit, &[]);

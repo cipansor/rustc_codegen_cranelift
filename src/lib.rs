@@ -90,11 +90,11 @@ pub mod tunables;
 
 pub use analyses::Analyses;
 pub use pass::{Pass, PassCtx, PassManager};
+pub(crate) use passes::inliner;
 pub use passes::{
     BlockMemForwardPass, BoundsCheckPass, DeadLoopPass, DivTestPass, IfConvertPass,
     MemcpyInlinePass, RecLoopPass, RotatePass, SincosPass, StoreForwardPass, UnrollPass,
 };
-pub(crate) use passes::{inliner, unroll};
 
 mod prelude {
     pub(crate) use cranelift_codegen::Context;
@@ -419,7 +419,6 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
     // code that relies on them (`memchr`, `aho-corasick`, `regex`) stays on the
     // SSE2 or scalar path. Unknown names (e.g. `crt-static`) are not ISA
     // features, so a failed `enable` is ignored.
-    let mut isa_builder = isa_builder;
     let cg_features = &sess.opts.cg.target_feature;
     let debug = std::env::var_os("CLIF_ISA_DEBUG").is_some();
 
@@ -462,18 +461,20 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
     // leaves `has_avx` unset and the backend silently keeps the SSE2 lowering.
     if matches!(target_tuple.architecture, target_lexicon::Architecture::X86_64) {
         let wants_avx = enabled.iter().any(|f| *f == "fma" || f.starts_with("avx"));
-        let wants_avx2 = enabled.iter().any(|f| f.starts_with("avx512"));
-        if wants_avx2 {
+        // AVX-512 implies AVX2, and AVX2 implies AVX; rustc applies the flags as
+        // written, so the implications have to be closed here.
+        let wants_avx512 = enabled.iter().any(|f| f.starts_with("avx512"));
+        if wants_avx512 {
             let _ = isa_builder.set("has_avx2", "true");
         }
-        if wants_avx || wants_avx2 {
+        if wants_avx || wants_avx512 {
             let _ = isa_builder.set("has_avx", "true");
         }
         if debug {
             eprintln!(
-                "clif: avx widening -> avx={:?} avx2={:?}",
-                wants_avx || wants_avx2,
-                wants_avx2
+                "clif: avx widening -> avx={} avx2={}",
+                wants_avx || wants_avx512,
+                wants_avx512
             );
         }
     }

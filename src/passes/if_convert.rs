@@ -82,6 +82,9 @@ fn is_cheap_to_speculate(op: Opcode) -> bool {
 }
 
 /// Whether a value is defined by an instruction inside `blocks`.
+/// Unlike [`super::util::defined_in_blocks`], a `Union` value counts as *not*
+/// defined: the conversion speculates on the arms, so an unknown provenance
+/// must keep the branch.
 fn defined_in(func: &ir::Function, v: Value, blocks: &FxHashSet<Block>) -> bool {
     match func.dfg.value_def(func.dfg.resolve_aliases(v)) {
         ir::ValueDef::Param(b, _) => blocks.contains(&b),
@@ -216,11 +219,7 @@ fn arm_value(arm: &Arm, map: &FxHashMap<Value, Value>) -> Value {
 /// cloned instruction that reads such an alias must be redirected to the clone
 /// too, or it would keep pointing at the original instruction about to be
 /// deleted.
-fn clone_arm_into_head(
-    func: &mut ir::Function,
-    brif: Inst,
-    arm: &Arm,
-) -> FxHashMap<Value, Value> {
+fn clone_arm_into_head(func: &mut ir::Function, brif: Inst, arm: &Arm) -> FxHashMap<Value, Value> {
     let mut arm_results: FxHashSet<Value> = FxHashSet::default();
     for inst in func.layout.block_insts(arm.block) {
         if inst == arm.term {
@@ -278,9 +277,6 @@ fn clone_arm_into_head(
 
 /// Returns whether any diamond was actually converted.
 pub fn run(func: &mut ir::Function, analyses: &mut crate::analyses::Analyses) -> bool {
-    if !crate::tunables::if_convert_enabled() {
-        return false;
-    }
     // Convert to a fixed point: one rewrite can expose another.
     let mut changed = false;
     while convert_one_sided(func, analyses) || convert_one(func, analyses) {
@@ -289,7 +285,6 @@ pub fn run(func: &mut ir::Function, analyses: &mut crate::analyses::Analyses) ->
     }
     changed
 }
-
 
 /// Convert `if cond { x = f(..) }` -- no `else` -- into
 /// `x = select(cond, f(..), x)`.
@@ -307,27 +302,22 @@ fn convert_one_sided(func: &mut ir::Function, analyses: &mut crate::analyses::An
         let InstructionData::Brif { arg: cond, blocks: arms, .. } = func.dfg.insts[term] else {
             continue;
         };
-        let targets = [
-            arms[0].block(&func.dfg.value_lists),
-            arms[1].block(&func.dfg.value_lists),
-        ];
+        let targets = [arms[0].block(&func.dfg.value_lists), arms[1].block(&func.dfg.value_lists)];
         if targets[0] == targets[1] {
             continue;
         }
         // `arm_is_then` records which branch runs the arm, because the select's
         // operands follow the condition's polarity.
-        for (arm_is_then, arm_block, join_call) in [
-            (true, targets[0], arms[1]),
-            (false, targets[1], arms[0]),
-        ] {
+        for (arm_is_then, arm_block, join_call) in
+            [(true, targets[0], arms[1]), (false, targets[1], arms[0])]
+        {
             let Some(arm_term) = single_jump(func, arm_block) else { continue };
             let InstructionData::Jump { destination: arm_dest, .. } = func.dfg.insts[arm_term]
             else {
                 continue;
             };
             let join = arm_dest.block(&func.dfg.value_lists);
-            if join != join_call.block(&func.dfg.value_lists) || join == head || join == arm_block
-            {
+            if join != join_call.block(&func.dfg.value_lists) || join == head || join == arm_block {
                 continue;
             }
             if func.dfg.num_block_params(join) != 1 {
@@ -339,7 +329,9 @@ fn convert_one_sided(func: &mut ir::Function, analyses: &mut crate::analyses::An
             }
             let Some(arm) = analyze_arm(func, &cfg, arm_block, join) else { continue };
             let arm_blocks: FxHashSet<Block> = [arm_block].into_iter().collect();
-            if defined_in(func, cond, &arm_blocks) || !arm_values_are_dead_outside(func, &arm, &arm_blocks) {
+            if defined_in(func, cond, &arm_blocks)
+                || !arm_values_are_dead_outside(func, &arm, &arm_blocks)
+            {
                 continue;
             }
             let else_args: Vec<ir::BlockArg> = join_call.args(&func.dfg.value_lists).collect();
@@ -369,11 +361,7 @@ fn rewrite_one_sided(
 ) {
     let map = clone_arm_into_head(func, brif, arm);
     let arm_val = arm_value(arm, &map);
-    let (t, f) = if arm_is_then {
-        (arm_val, else_val)
-    } else {
-        (else_val, arm_val)
-    };
+    let (t, f) = if arm_is_then { (arm_val, else_val) } else { (else_val, arm_val) };
     let select = {
         let mut pos = FuncCursor::new(func);
         pos.goto_inst(brif);

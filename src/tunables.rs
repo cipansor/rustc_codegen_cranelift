@@ -299,3 +299,52 @@ pub fn inline_growth_pct() -> usize {
         None => crate::passes::inliner::GROWTH_PCT,
     })
 }
+
+/// Whether small `match`es lower to a compare chain instead of a jump table
+/// (`CLIF_NO_SMALL_SWITCH` disables it).
+pub fn small_switch_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !flag("CLIF_NO_SMALL_SWITCH"))
+}
+
+/// Whether small callees in the same codegen unit are inlined into their
+/// callers (`CLIF_NO_CODEGEN_INLINE` disables it).
+pub fn codegen_inline_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !flag("CLIF_NO_CODEGEN_INLINE"))
+}
+
+/// Whether the recursive-linear-recurrence pass runs (`CLIF_NO_REC_LOOP`
+/// disables it).
+pub fn rec_loop_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !flag("CLIF_NO_REC_LOOP"))
+}
+
+/// Whether the `sin`+`cos` fusion pass runs (`CLIF_NO_SINCOS` disables it).
+pub fn sincos_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !flag("CLIF_NO_SINCOS"))
+}
+
+/// Whether x86 float truncation may go through a saturating int conversion
+/// (`CLIF_NO_TRUNC_INT` disables it).
+pub fn trunc_int_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !flag("CLIF_NO_TRUNC_INT"))
+}
+
+/// Extra inlining budget a caller may spend on hot callees only
+/// (`CLIF_NO_HOT_INLINE` lifts the cap for bisecting).
+pub fn hot_inline_budget() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        if flag("CLIF_NO_HOT_INLINE") { usize::MAX } else { crate::passes::inliner::HOT_CALLS }
+    })
+}
+
+/// Per-call-site reporting of the bounds-check pass (`CLIF_BCE_DEBUG`).
+pub fn bounds_check_debug() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| flag("CLIF_BCE_DEBUG"))
+}

@@ -29,18 +29,14 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::Imm64;
 use cranelift_codegen::ir::{self, Block, Inst, InstBuilder, Opcode, Value};
 
+use super::util::{branch_targets, defined_in_blocks, iconst_bits};
+
 /// Number of loop iterations folded into one guarded step.
 pub const UNROLL_FACTOR: u64 = 128;
 
 /// Upper bound on the induction step we are willing to scale, so that the
 /// arithmetic stays well clear of the type's range.
 const MAX_DELTA: u64 = 1 << 40;
-
-/// Largest `delta * (factor - 1)` the wide step may use. The guard proves the
-/// wide path runs `factor` iterations that all satisfy the loop test by
-/// checking `iv + (factor-1)*delta`; that argument only holds while the product
-/// itself does not wrap, so it is bounded here and the factor is shrunk to fit.
-const MAX_LAST: u64 = 1 << 62;
 
 /// Widest step the partial-reassociation path will clone. Each iteration costs a
 /// body copy, and the win saturates once the multiply chain is broken, so a small
@@ -69,19 +65,6 @@ pub const CLONE_MAX_INSTS: usize = 64;
 /// Rebuilding each atom per step costs O(factor^2) multiplies, so a large factor
 /// is counter-productive; 2 keeps every multiply shallow and independent.
 pub const ATOM_FACTOR: u64 = 3;
-
-/// Shrink `factor` until `delta * (factor - 1)` cannot overflow, and report the
-/// largest usable factor (>= 2), or `None` when even two iterations overflow.
-fn safe_factor(delta: u64, factor: u64) -> Option<u64> {
-    let mut factor = factor.min(MAX_LAST / delta.max(1) + 1);
-    while factor >= 2 {
-        if delta.checked_mul(factor - 1).is_some_and(|last| last <= MAX_LAST) {
-            return Some(factor);
-        }
-        factor -= 1;
-    }
-    None
-}
 
 fn unroll_factor() -> u64 {
     crate::tunables::unroll_factor()
@@ -610,7 +593,7 @@ fn local_bound(func: &ir::Function, x: Value) -> Option<u64> {
             if bits < 64 { Some((1u64 << bits) - 1) } else { None }
         }
         ir::InstructionData::Binary { opcode: Opcode::Band, args } => {
-            const_of(func, args[0]).or_else(|| const_of(func, args[1]))
+            iconst_bits(func, args[0]).or_else(|| iconst_bits(func, args[1]))
         }
         _ => None,
     }
@@ -662,7 +645,7 @@ fn upper_bound_from_icmp(
     let b = func.dfg.resolve_aliases(b);
     // `x < C` / `x <= C` (x on the left).
     if a == x {
-        if let Some(c) = const_of(func, b) {
+        if let Some(c) = iconst_bits(func, b) {
             match cc {
                 IntCC::UnsignedLessThan | IntCC::UnsignedLessThanOrEqual => return Some(c),
                 _ => {}
@@ -671,7 +654,7 @@ fn upper_bound_from_icmp(
     }
     // `C > x` / `C >= x` (x on the right).
     if b == x {
-        if let Some(c) = const_of(func, a) {
+        if let Some(c) = iconst_bits(func, a) {
             match cc {
                 IntCC::UnsignedGreaterThan | IntCC::UnsignedGreaterThanOrEqual => return Some(c),
                 _ => {}
@@ -679,40 +662,6 @@ fn upper_bound_from_icmp(
         }
     }
     None
-}
-
-fn successors(func: &ir::Function, block: Block) -> Vec<Block> {
-    let dfg = &func.dfg;
-    let mut out = Vec::new();
-    for inst in func.layout.block_insts(block) {
-        for call in dfg.insts[inst].branch_destination(&dfg.jump_tables, &dfg.exception_tables) {
-            out.push(call.block(&dfg.value_lists));
-        }
-    }
-    out
-}
-
-pub fn const_of(func: &ir::Function, v: Value) -> Option<u64> {
-    let v = func.dfg.resolve_aliases(v);
-    let ir::ValueDef::Result(inst, 0) = func.dfg.value_def(v) else { return None };
-    match func.dfg.insts[inst] {
-        ir::InstructionData::UnaryImm { opcode: Opcode::Iconst, imm, .. } => {
-            Some(imm.bits() as u64)
-        }
-        _ => None,
-    }
-}
-
-/// Whether `v` is defined inside one of `blocks` (as a parameter or a result).
-fn defined_in(func: &ir::Function, v: Value, blocks: &[Block]) -> bool {
-    let dfg = &func.dfg;
-    match dfg.value_def(dfg.resolve_aliases(v)) {
-        ir::ValueDef::Param(b, _) => blocks.contains(&b),
-        ir::ValueDef::Result(inst, _) => {
-            func.layout.inst_block(inst).is_some_and(|b| blocks.contains(&b))
-        }
-        ir::ValueDef::Union(..) => true,
-    }
 }
 
 fn analyze(func: &ir::Function) -> Vec<Plan> {
@@ -776,7 +725,7 @@ fn analyze(func: &ir::Function) -> Vec<Plan> {
         // The loop must have a single back edge, and it must be the body's.
         let loop_blocks = [header, body];
         let back_edges =
-            loop_blocks.iter().filter(|&&b| successors(func, b).contains(&header)).count();
+            loop_blocks.iter().filter(|&&b| branch_targets(func, b).contains(&header)).count();
         if back_edges != 1 {
             if dbg {
                 eprintln!("[unroll]     X: back_edges={back_edges}");
@@ -838,7 +787,7 @@ fn analyze(func: &ir::Function) -> Vec<Plan> {
         // only acceptable when it is a constant, which clif emits inline in
         // the header for a literal trip count.
         let loop_blocks = [header, body];
-        if const_of(func, bound).is_none() && defined_in(func, bound, &loop_blocks) {
+        if iconst_bits(func, bound).is_none() && defined_in_blocks(func, bound, &loop_blocks) {
             if dbg {
                 eprintln!("[unroll]     X: bound not invariant");
             }
@@ -880,7 +829,7 @@ fn analyze(func: &ir::Function) -> Vec<Plan> {
             continue;
         };
         let iv = dfg.resolve_aliases(iv);
-        let delta = match (const_of(func, sargs[0]), const_of(func, sargs[1])) {
+        let delta = match (iconst_bits(func, sargs[0]), iconst_bits(func, sargs[1])) {
             (None, Some(d)) if dfg.resolve_aliases(sargs[0]) == iv => d,
             (Some(d), None) if dfg.resolve_aliases(sargs[1]) == iv => d,
             _ => {
@@ -1158,9 +1107,15 @@ fn analyze_affine(func: &ir::Function, plan: &Plan) -> Option<Vec<Option<Affine>
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
             let results = dfg.inst_results(inst);
-            if let ir::InstructionData::UnaryImm { opcode: Opcode::Iconst, imm, .. } = dfg.insts[inst] {
+            if let ir::InstructionData::UnaryImm { opcode: Opcode::Iconst, imm, .. } =
+                dfg.insts[inst]
+            {
                 if results.len() == 1 && is_i64(results[0]) {
-                    forms[results[0].as_u32() as usize] = Some(Affine { coeffs: vec![0; n], c: imm.bits() as u64, atoms: Vec::new() });
+                    forms[results[0].as_u32() as usize] = Some(Affine {
+                        coeffs: vec![0; n],
+                        c: imm.bits() as u64,
+                        atoms: Vec::new(),
+                    });
                 }
             }
         }
@@ -1459,7 +1414,7 @@ fn detect_lane(func: &ir::Function, plan: &Plan, forms: &[Option<Affine>]) -> Op
     if n != 3 || plan.delta != 1 {
         return None;
     }
-    let bound = const_of(func, plan.bound)?;
+    let bound = iconst_bits(func, plan.bound)?;
     if bound == 0 {
         return None;
     }
@@ -1565,7 +1520,7 @@ fn apply_lanes(func: &mut ir::Function, plan: &Plan, li: &LaneInfo) -> bool {
     // vs 23 at F=4), while F=2 wastes ILP. Interleaved A/B on p8_minmax: F=2
     // ~23.4, F=4 ~23.1, F=6 ~24.2 ms.
     let cap = crate::tunables::lane_factor();
-    let Some(F) = [4u64, 6, 2].into_iter().filter(|f| *f <= cap).find(|f| b % f == 0) else {
+    let Some(lanes) = [4u64, 6, 2].into_iter().filter(|f| *f <= cap).find(|f| b % f == 0) else {
         return false;
     };
     let c = li.c;
@@ -1665,17 +1620,17 @@ fn apply_lanes(func: &mut ir::Function, plan: &Plan, li: &LaneInfo) -> bool {
         ir::BlockArg::Value(v) => func.dfg.resolve_aliases(v),
         _ => return false,
     };
-    if const_of(func, iv0) != Some(0) {
+    if iconst_bits(func, iv0) != Some(0) {
         return false;
     }
 
-    let fu = F as usize;
+    let fu = lanes as usize;
     let mut cpow = vec![1u64; fu + 1];
     for k in 1..=fu {
         cpow[k] = cpow[k - 1].wrapping_mul(c);
     }
     let s: u64 = (0..fu).fold(0u64, |a, k| a.wrapping_add(cpow[k]));
-    let slope = s.wrapping_mul(F);
+    let slope = s.wrapping_mul(lanes);
     // `a_j = C^j * a_0 + pro_const[j]` for j = 1..F.
     let mut pro_const = vec![0u64; fu + 1];
     for j in 1..=fu {
@@ -1708,7 +1663,7 @@ fn apply_lanes(func: &mut ir::Function, plan: &Plan, li: &LaneInfo) -> bool {
     let lh_iv = func.dfg.append_block_param(lh, i64t);
     let lh_fb = func.dfg.append_block_param(lh, i64t);
     let mut lh_a = Vec::new();
-    for _ in 0..F {
+    for _ in 0..lanes {
         lh_a.push(func.dfg.append_block_param(lh, i64t));
     }
     let lh_acur = func.dfg.append_block_param(lh, i64t);
@@ -1719,7 +1674,7 @@ fn apply_lanes(func: &mut ir::Function, plan: &Plan, li: &LaneInfo) -> bool {
     let lb_iv = func.dfg.append_block_param(lb, i64t);
     let lb_fb = func.dfg.append_block_param(lb, i64t);
     let mut lb_a = Vec::new();
-    for _ in 0..F {
+    for _ in 0..lanes {
         lb_a.push(func.dfg.append_block_param(lb, i64t));
     }
     let lb_acur = func.dfg.append_block_param(lb, i64t);
@@ -1737,7 +1692,7 @@ fn apply_lanes(func: &mut ir::Function, plan: &Plan, li: &LaneInfo) -> bool {
             let cj = pos.ins().iconst(i64t, Imm64::new(cpow[j] as i64));
             let mut v = pos.ins().imul(a0, cj);
             if pro_const[j] != 0 {
-                v = pos.ins().iadd_imm(v, Imm64::new(pro_const[j] as i64));
+                v = pos.ins().iadd_imm_s(v, Imm64::new(pro_const[j] as i64));
             }
             a_vals.push(v);
         }
@@ -1794,14 +1749,14 @@ fn apply_lanes(func: &mut ir::Function, plan: &Plan, li: &LaneInfo) -> bool {
             mn = pos.ins().select(cmp, x, y);
         }
         let acur_new = lb_a[fu - 1];
-        let fb_new = pos.ins().iadd_imm(lb_fb, Imm64::new(slope as i64));
-        let iv_new = pos.ins().iadd_imm(lb_iv, Imm64::new(F as i64));
+        let fb_new = pos.ins().iadd_imm_s(lb_fb, Imm64::new(slope as i64));
+        let iv_new = pos.ins().iadd_imm_s(lb_iv, Imm64::new(lanes as i64));
         let cf = pos.ins().iconst(i64t, Imm64::new(cpow[fu] as i64));
         let mut new_a = Vec::new();
         for l in 0..fu {
             let t = pos.ins().imul(lb_a[l], cf);
             let fl = if lane_const[l + 1] != 0 {
-                pos.ins().iadd_imm(lb_fb, Imm64::new(lane_const[l + 1] as i64))
+                pos.ins().iadd_imm_s(lb_fb, Imm64::new(lane_const[l + 1] as i64))
             } else {
                 lb_fb
             };
@@ -1939,7 +1894,8 @@ fn float_reduction(func: &ir::Function, plan: &Plan) -> bool {
         }
         let Some(&arg) = args.get(k) else { continue };
         let ir::BlockArg::Value(arg) = arg else { continue };
-        let ir::ValueDef::Result(inst, 0) = func.dfg.value_def(func.dfg.resolve_aliases(arg)) else {
+        let ir::ValueDef::Result(inst, 0) = func.dfg.value_def(func.dfg.resolve_aliases(arg))
+        else {
             continue;
         };
         if !plan.chain.iter().any(|&b| func.layout.block_insts(b).any(|i| i == inst)) {
@@ -2164,7 +2120,7 @@ fn apply_partial(func: &mut ir::Function, plan: &Plan, factor: u64, forms: &[Opt
     // independent of each other, so the chain they replace disappears even though
     // the instruction count is unchanged.
     let (guard, pre) = {
-        let bound_const = const_of(func, plan.bound);
+        let bound_const = iconst_bits(func, plan.bound);
         let mut pos = FuncCursor::new(func);
         pos.goto_first_insertion_point(plan.body);
         let guard = build_guard(&mut pos, plan, last, bound_const);
@@ -2384,7 +2340,7 @@ fn apply_clone(func: &mut ir::Function, plan: &Plan, factor: u64) {
     // `factor` iterations satisfy the loop test. `iv + last` must also not wrap,
     // which would otherwise make the test see a small value.
     let guard = {
-        let bound_const = const_of(func, plan.bound);
+        let bound_const = iconst_bits(func, plan.bound);
         let mut pos = FuncCursor::new(func);
         pos.goto_first_insertion_point(plan.chain[0]);
         build_guard(&mut pos, plan, last, bound_const)

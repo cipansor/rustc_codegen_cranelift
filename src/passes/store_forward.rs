@@ -44,7 +44,6 @@ type Avail = FxHashMap<Key, (Value, types::Type)>;
 /// trusted when its access stays inside the slot.
 #[derive(Clone, Copy)]
 struct Confined {
-    slot: StackSlot,
     bound: u64,
     size: u64,
 }
@@ -95,11 +94,7 @@ const PROV_MAX_NODES: usize = 4096;
 /// Returns false when [`PROV_MAX_NODES`] was exceeded, i.e. the set is
 /// incomplete: the caller must then treat *no* slot as private rather than
 /// assume the unvisited ones are absent.
-fn for_each_provenance_slot(
-    func: &ir::Function,
-    v: Value,
-    mut f: impl FnMut(StackSlot),
-) -> bool {
+fn for_each_provenance_slot(func: &ir::Function, v: Value, mut f: impl FnMut(StackSlot)) -> bool {
     PROV_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let ProvScratch { seen, work } = &mut *scratch;
@@ -196,12 +191,7 @@ fn const_upper_bound(func: &ir::Function, v: Value, depth: u32) -> Option<u64> {
     ADDR_CACHE.with(|c| bound_rec(func, &mut c.borrow_mut(), v, depth))
 }
 
-fn bound_rec(
-    func: &ir::Function,
-    cache: &mut AddrCache,
-    v: Value,
-    depth: u32,
-) -> Option<u64> {
+fn bound_rec(func: &ir::Function, cache: &mut AddrCache, v: Value, depth: u32) -> Option<u64> {
     if depth == 0 {
         return None;
     }
@@ -273,17 +263,6 @@ fn confined_slot(func: &ir::Function, v: Value, depth: u32) -> Option<(StackSlot
 }
 
 pub fn run(
-    func: &mut ir::Function,
-    endianness: ir::Endianness,
-    analyses: &mut crate::analyses::Analyses,
-) {
-    if !crate::tunables::store_forward_enabled() {
-        return;
-    }
-    run_body(func, endianness, analyses);
-}
-
-fn run_body(
     func: &mut ir::Function,
     endianness: ir::Endianness,
     analyses: &mut crate::analyses::Analyses,
@@ -365,15 +344,6 @@ fn run_body(
     }
 }
 
-/// The stack slot a `stack_addr` value (already alias-resolved) refers to.
-fn slot_of_resolved(dfg: &ir::DataFlowGraph, arg: Value) -> Option<StackSlot> {
-    let ir::ValueDef::Result(def_inst, 0) = dfg.value_def(arg) else { return None };
-    let ir::InstructionData::StackAddr { stack_slot, .. } = dfg.insts[def_inst] else {
-        return None;
-    };
-    Some(stack_slot)
-}
-
 /// If `addr` is a `stack_addr` of a known slot, or a tracked pointer base,
 /// return the base and the byte offset at which `inst` accesses it.
 fn mem_key(
@@ -386,7 +356,8 @@ fn mem_key(
     // A slot key is only usable when the slot is private: `tracked` rejects a
     // slot it does not know, so folding an address to a slot the pass cannot
     // track would lose the forwarding the pointer key still allows.
-    if let Some((slot, base_off)) = const_addr(func, addr, 8).filter(|&(s, _)| private.contains(&s)) {
+    if let Some((slot, base_off)) = const_addr(func, addr, 8).filter(|&(s, _)| private.contains(&s))
+    {
         // The effective range has to be representable and lie inside the slot.
         // Unchecked arithmetic here wraps: a folded displacement of `i64::MAX`
         // puts the end below zero, which passes the upper-bound test and keys the
@@ -423,14 +394,14 @@ fn access_size(func: &ir::Function, inst: Inst) -> Option<u32> {
     Some(dfg.value_type(value).bytes())
 }
 
-/// `(slot, byte offset)` when `value` is a constant expression over
-/// `stack_addr`: `stack_addr`, `iadd` and `imul` of constants.
-///
-/// clif indexes aggregate fields as `iadd(stack_addr, imul(iconst, iconst))`, so
-/// without folding the chain each field access gets its own pointer base and no
-/// store matches the load that reads it back: the aggregate shape stays
-/// unforwarded. Exact constants only — a bound cannot say two accesses hit the
-/// same bytes.
+// `(slot, byte offset)` when `value` is a constant expression over
+// `stack_addr`: `stack_addr`, `iadd` and `imul` of constants.
+//
+// clif indexes aggregate fields as `iadd(stack_addr, imul(iconst, iconst))`, so
+// without folding the chain each field access gets its own pointer base and no
+// store matches the load that reads it back: the aggregate shape stays
+// unforwarded. Exact constants only — a bound cannot say two accesses hit the
+// same bytes.
 thread_local! {
     /// Memoised [`param_addr`] answers, cleared once per function.
     static PARAM_ADDR: std::cell::RefCell<FxHashMap<Value, Option<(StackSlot, i64)>>> =
@@ -475,8 +446,7 @@ fn param_addr(
                 if dest.block(&dfg.value_lists) != block {
                     continue;
                 }
-                let Some(arg) =
-                    dest.args(&dfg.value_lists).nth(index).and_then(|a| a.as_value())
+                let Some(arg) = dest.args(&dfg.value_lists).nth(index).and_then(|a| a.as_value())
                 else {
                     ok = false;
                     continue;
@@ -709,7 +679,7 @@ fn analyze(func: &ir::Function) -> Option<Bases> {
         let size = u64::from(data.size);
         // A bound that already leaves the slot proves nothing about neighbours.
         if bound <= size {
-            confined.insert(base, Confined { slot, bound, size });
+            confined.insert(base, Confined { bound, size });
         }
     }
 
@@ -803,7 +773,8 @@ fn record_store(
     prov: &FxHashMap<Base, StackSlot>,
 ) -> Option<Key> {
     let ty = func.dfg.value_type(value);
-    let Some((base, off)) = mem_key(func, inst, addr, private).filter(|k| tracked(k, private, ptr_bases))
+    let Some((base, off)) =
+        mem_key(func, inst, addr, private).filter(|k| tracked(k, private, ptr_bases))
     else {
         // Store through an address the pass does not track: it may alias any
         // tracked pointer base, so every pointer fact is invalidated. A private
@@ -1052,8 +1023,7 @@ fn transfer(
                     continue;
                 }
                 record_store(
-                    func, inst, value, addr, &mut avail, private, ptr_bases, loaded, confined,
-                    prov,
+                    func, inst, value, addr, &mut avail, private, ptr_bases, loaded, confined, prov,
                 );
             }
         }
@@ -1296,9 +1266,7 @@ fn drop_dead_stores(
                 // displacement, so any read of the slot keeps the store alive.
                 Base::Ptr(p) => {
                     let confined = confined_slot(func, p, 8);
-                    ptr_reads.contains(&slot)
-                        || reads.contains_key(&slot)
-                        || confined.is_none()
+                    ptr_reads.contains(&slot) || reads.contains_key(&slot) || confined.is_none()
                 }
             };
             if !overlaps {
@@ -1438,16 +1406,9 @@ mod tests {
     /// pass bails on a function without one), a store at each of `stores`, a
     /// load at each of `loads`, and a return of the sum of the loads. Returns
     /// the function, the stored values and the load results.
-    fn pointer_access(
-        stores: &[i32],
-        loads: &[i32],
-    ) -> (ir::Function, Vec<Value>, Vec<Value>) {
+    fn pointer_access(stores: &[i32], loads: &[i32]) -> (ir::Function, Vec<Value>, Vec<Value>) {
         let mut func = ir::Function::new();
-        func.create_sized_stack_slot(ir::StackSlotData::new(
-            ir::StackSlotKind::ExplicitSlot,
-            8,
-            0,
-        ));
+        func.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 0));
         let block = func.dfg.make_block();
         func.layout.append_block(block);
         let mut stored = Vec::new();

@@ -16,45 +16,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cranelift_codegen::ir::{self, Block, Inst, Value};
 
-/// Successors of `b` when its terminator is a plain `jump`/`brif`.
-fn successors(func: &ir::Function, b: Block) -> Option<Vec<Block>> {
-    let term = func.layout.last_inst(b)?;
-    let pool = &func.dfg.value_lists;
-    match &func.dfg.insts[term] {
-        ir::InstructionData::Jump { destination, .. } => {
-            Some(vec![destination.block(pool)])
-        }
-        ir::InstructionData::Brif { blocks, .. } => {
-            Some(vec![blocks[0].block(pool), blocks[1].block(pool)])
-        }
-        _ => None,
-    }
-}
+use super::util::{block_is_pure, term_successors};
 
 fn predecessor_map(func: &ir::Function) -> BTreeMap<Block, Vec<Block>> {
     let mut map: BTreeMap<Block, Vec<Block>> = BTreeMap::new();
     for b in func.layout.blocks() {
         map.entry(b).or_default();
-        if let Some(succs) = successors(func, b) {
+        if let Some(succs) = term_successors(func, b) {
             for s in succs {
                 map.entry(s).or_default().push(b);
             }
         }
     }
     map
-}
-
-fn is_pure(func: &ir::Function, b: Block) -> bool {
-    for inst in func.layout.block_insts(b) {
-        let op = func.dfg.insts[inst].opcode();
-        if op.is_branch() {
-            continue;
-        }
-        if op.is_call() || op.can_store() || op.can_trap() || op.other_side_effects() {
-            return false;
-        }
-    }
-    true
 }
 
 /// Conservative termination check: the header's `brif` must compare a header
@@ -105,7 +79,7 @@ fn advances_counter_by_one(
         if b == h {
             continue;
         }
-        let Some(succs) = successors(func, b) else { continue };
+        let Some(succs) = term_successors(func, b) else { continue };
         if !succs.contains(&h) {
             continue;
         }
@@ -187,7 +161,7 @@ fn dead_loop(
         // The header is removed as part of the region, so it must be
         // side-effect-free too: its condition may write memory (e.g.
         // `while { *out = 7; i < n } { .. }`), which must not be dropped.
-        if !is_pure(func, h) {
+        if !block_is_pure(func, h) {
             continue;
         }
         // Region = everything reachable from the body without entering the exit.
@@ -199,11 +173,11 @@ fn dead_loop(
             if b == exit || b == h || region.contains(&b) {
                 continue;
             }
-            if !func.layout.is_block_inserted(b) || !is_pure(func, b) {
+            if !func.layout.is_block_inserted(b) || !block_is_pure(func, b) {
                 closed = false;
                 break;
             }
-            let Some(succs) = successors(func, b) else {
+            let Some(succs) = term_successors(func, b) else {
                 closed = false;
                 break;
             };
@@ -252,7 +226,7 @@ fn dead_loop(
                 break;
             }
             // A block may leave the loop only through the header's exit edge.
-            let Some(succs) = successors(func, b) else {
+            let Some(succs) = term_successors(func, b) else {
                 ok = false;
                 break;
             };
@@ -298,9 +272,7 @@ fn dead_loop(
                     }
                     _ => {}
                 }
-                if direct
-                    .chain(branch_args)
-                    .any(|a| defined.contains(&func.dfg.resolve_aliases(a)))
+                if direct.chain(branch_args).any(|a| defined.contains(&func.dfg.resolve_aliases(a)))
                 {
                     escapes = true;
                     break;

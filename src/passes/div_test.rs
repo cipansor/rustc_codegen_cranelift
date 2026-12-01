@@ -56,9 +56,6 @@ struct Candidate {
 
 /// Returns whether any `urem`-by-constant was actually rewritten.
 pub fn run(func: &mut ir::Function) -> bool {
-    if !crate::tunables::div_test_enabled() {
-        return false;
-    }
     let candidates = collect(func);
     let changed = !candidates.is_empty();
     for cand in candidates {

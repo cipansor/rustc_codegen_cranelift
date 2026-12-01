@@ -39,6 +39,8 @@ use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{self, Block, BlockArg, Inst, InstBuilder, Opcode, Value};
 
+use super::util::{branch_targets, defined_in_blocks, iconst_bits};
+
 /// Everything the rewrite needs, gathered while `func` is only borrowed shared.
 struct Prepared {
     latch_blk: Block,
@@ -54,9 +56,6 @@ struct Prepared {
 }
 
 pub fn run(func: &mut ir::Function) {
-    if !crate::tunables::rotate_enabled() {
-        return;
-    }
     // Only a block that some `jump` targets can be a loop header, so collect
     // those once and skip the reachability walk for every other branch.
     let mut jump_targets: FxHashSet<Block> = FxHashSet::default();
@@ -78,17 +77,6 @@ pub fn run(func: &mut ir::Function) {
     }
 }
 
-fn successors(func: &ir::Function, block: Block) -> Vec<Block> {
-    let dfg = &func.dfg;
-    let mut out = Vec::new();
-    for inst in func.layout.block_insts(block) {
-        for call in dfg.insts[inst].branch_destination(&dfg.jump_tables, &dfg.exception_tables) {
-            out.push(call.block(&dfg.value_lists));
-        }
-    }
-    out
-}
-
 /// Whether `goal` is reachable from `start` without expanding `avoid`.
 fn reachable_avoid(func: &ir::Function, start: Block, goal: Block, avoid: Block) -> bool {
     if start == goal {
@@ -101,7 +89,7 @@ fn reachable_avoid(func: &ir::Function, start: Block, goal: Block, avoid: Block)
     let mut stack = vec![start];
     seen.insert(start);
     while let Some(b) = stack.pop() {
-        for s in successors(func, b) {
+        for s in branch_targets(func, b) {
             if s == goal {
                 return true;
             }
@@ -120,7 +108,7 @@ fn loop_region(func: &ir::Function, start: Block, avoid: Block) -> Vec<Block> {
     let mut stack = vec![start];
     seen.insert(start);
     while let Some(b) = stack.pop() {
-        for s in successors(func, b) {
+        for s in branch_targets(func, b) {
             if s == avoid || !seen.insert(s) {
                 continue;
             }
@@ -130,26 +118,6 @@ fn loop_region(func: &ir::Function, start: Block, avoid: Block) -> Vec<Block> {
     let mut out: Vec<Block> = seen.into_iter().collect();
     out.push(avoid);
     out
-}
-
-fn defined_in(func: &ir::Function, v: Value, blocks: &[Block]) -> bool {
-    let dfg = &func.dfg;
-    match dfg.value_def(dfg.resolve_aliases(v)) {
-        ir::ValueDef::Param(b, _) => blocks.contains(&b),
-        ir::ValueDef::Result(inst, _) => {
-            func.layout.inst_block(inst).is_some_and(|b| blocks.contains(&b))
-        }
-        ir::ValueDef::Union(..) => true,
-    }
-}
-
-fn const_of(func: &ir::Function, v: Value) -> Option<u64> {
-    let v = func.dfg.resolve_aliases(v);
-    let ir::ValueDef::Result(inst, 0) = func.dfg.value_def(v) else { return None };
-    match func.dfg.insts[inst] {
-        ir::InstructionData::UnaryImm { opcode: Opcode::Iconst, imm, .. } => Some(imm.bits() as u64),
-        _ => None,
-    }
 }
 
 /// Whether the loop region reads a value the header defines non-constantly.
@@ -174,7 +142,7 @@ fn header_values_escape(
     for inst in func.layout.block_insts(h) {
         for &r in dfg.inst_results(inst) {
             let rr = dfg.resolve_aliases(r);
-            if const_of(func, rr).is_none() {
+            if iconst_bits(func, rr).is_none() {
                 hdr.insert(rr);
             }
         }
@@ -189,8 +157,7 @@ fn header_values_escape(
                     return true;
                 }
             }
-            for call in
-                dfg.insts[inst].branch_destination(&dfg.jump_tables, &dfg.exception_tables)
+            for call in dfg.insts[inst].branch_destination(&dfg.jump_tables, &dfg.exception_tables)
             {
                 for arg in call.args(pool) {
                     if let BlockArg::Value(v) = arg {
@@ -292,7 +259,7 @@ fn prepare(func: &ir::Function, h: Block) -> Option<Prepared> {
     let mut stack = vec![targets[0], targets[1]];
     reach.extend(stack.iter().copied());
     while let Some(b) = stack.pop() {
-        for s in successors(func, b) {
+        for s in branch_targets(func, b) {
             if s != h && reach.insert(s) {
                 stack.push(s);
             }
@@ -385,7 +352,7 @@ fn prepare(func: &ir::Function, h: Block) -> Option<Prepared> {
         // A constant is identical on every iteration, so the copy defined in the
         // header dominates the latch and can be reused. A non-constant header
         // instruction would hold the first iteration's value, so it is refused.
-        if const_of(func, rv).is_some() || !defined_in(func, rv, &region) {
+        if iconst_bits(func, rv).is_some() || !defined_in_blocks(func, rv, &region) {
             Some(rv)
         } else {
             None
@@ -429,13 +396,8 @@ fn try_rotate(func: &mut ir::Function, h: Block) -> bool {
         p.back_vals.iter().map(|v| BlockArg::Value(*v)),
         &mut vpool,
     );
-    let exit_call =
-        ir::BlockCall::new(p.exit_target, p.new_exit_args.iter().copied(), &mut vpool);
-    let arms = if p.body_idx == 0 {
-        [body_call, exit_call]
-    } else {
-        [exit_call, body_call]
-    };
+    let exit_call = ir::BlockCall::new(p.exit_target, p.new_exit_args.iter().copied(), &mut vpool);
+    let arms = if p.body_idx == 0 { [body_call, exit_call] } else { [exit_call, body_call] };
     let data = ir::InstructionData::Brif { opcode: Opcode::Brif, arg: cond2, blocks: arms };
     let inst = func.dfg.make_inst(data);
     func.layout.append_inst(inst, p.latch_blk);

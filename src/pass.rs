@@ -14,9 +14,11 @@ pub struct PassCtx<'a> {
 }
 
 pub trait Pass {
-    fn name(&self) -> &'static str;
-
-    /// Run the pass over `pctx.ctx.func`. Returns whether the function changed.
+    /// Run the pass over `pctx.ctx.func`.
+    ///
+    /// Returns whether the function *may* have changed. Returning `false` asserts
+    /// that it did not, which lets the manager keep the cached analyses; a pass
+    /// that cannot tell must return `true`.
     fn run(&mut self, pctx: &mut PassCtx<'_>) -> bool;
 }
 
@@ -35,14 +37,11 @@ impl<'a> PassManager<'a> {
         self
     }
 
-    pub fn passes(&self) -> impl Iterator<Item = &dyn Pass> {
-        self.passes.iter().map(|p| p.as_ref())
-    }
-
     pub fn run(&mut self, pctx: &mut PassCtx<'_>) {
         for pass in &mut self.passes {
-            pass.run(pctx);
-            pctx.analyses.invalidate();
+            if pass.run(pctx) {
+                pctx.analyses.invalidate();
+            }
         }
     }
 }

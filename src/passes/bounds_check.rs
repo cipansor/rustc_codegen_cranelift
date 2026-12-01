@@ -18,28 +18,10 @@
 use std::collections::BTreeSet;
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
-use cranelift_codegen::ir::{self, condcodes::IntCC, Block, Inst, InstBuilder, Opcode, Value};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{self, Block, Inst, InstBuilder, Opcode, Value};
 
-fn successors(func: &ir::Function, b: Block) -> Option<Vec<Block>> {
-    let term = func.layout.last_inst(b)?;
-    let pool = &func.dfg.value_lists;
-    match &func.dfg.insts[term] {
-        ir::InstructionData::Jump { destination, .. } => Some(vec![destination.block(pool)]),
-        ir::InstructionData::Brif { blocks, .. } => {
-            Some(vec![blocks[0].block(pool), blocks[1].block(pool)])
-        }
-        _ => None,
-    }
-}
-
-fn icmp_parts(dfg: &ir::DataFlowGraph, v: Value) -> Option<(IntCC, Value, Value)> {
-    let v = dfg.resolve_aliases(v);
-    let inst = dfg.value_def(v).inst()?;
-    match &dfg.insts[inst] {
-        ir::InstructionData::IntCompare { args, cond, .. } => Some((*cond, args[0], args[1])),
-        _ => None,
-    }
-}
+use super::util::{block_is_pure, icmp_parts, term_successors};
 
 /// A block whose only job is to report a panic: no parameters, ends in `trap`.
 fn is_panic_block(func: &ir::Function, b: Block) -> bool {
@@ -50,19 +32,6 @@ fn is_panic_block(func: &ir::Function, b: Block) -> bool {
         return false;
     };
     func.dfg.insts[term].opcode() == Opcode::Trap
-}
-
-fn is_pure(func: &ir::Function, b: Block) -> bool {
-    for inst in func.layout.block_insts(b) {
-        let op = func.dfg.insts[inst].opcode();
-        if op.is_branch() {
-            continue;
-        }
-        if op.is_call() || op.can_store() || op.can_trap() || op.other_side_effects() {
-            return false;
-        }
-    }
-    true
 }
 
 /// Rebuild a panic block (rustc's `call panic_bounds_check(idx, len, loc); trap`)
@@ -159,9 +128,7 @@ fn make_jump(func: &mut ir::Function, inst: Inst, target: Block) {
     // predecessor must pass exactly that many (`remove_constant_phis` asserts
     // it, and a mismatch silently drops the values).
     let args: Vec<ir::BlockArg> = match &func.dfg.insts[inst] {
-        ir::InstructionData::Brif { blocks, .. } => {
-            blocks[0].args(&func.dfg.value_lists).collect()
-        }
+        ir::InstructionData::Brif { blocks, .. } => blocks[0].args(&func.dfg.value_lists).collect(),
         _ => Vec::new(),
     };
     let mut pool = std::mem::take(&mut func.dfg.value_lists);
@@ -173,11 +140,10 @@ fn make_jump(func: &mut ir::Function, inst: Inst, target: Block) {
 }
 
 fn dbg(h: Block, why: &str) {
-    if std::env::var_os("CLIF_BCE_DEBUG").is_some() {
+    if crate::tunables::bounds_check_debug() {
         eprintln!("[bce] {:?}: {why}", h);
     }
 }
-
 
 struct Check {
     inst: Inst,
@@ -196,7 +162,7 @@ fn try_eliminate(func: &mut ir::Function, h: Block) -> bool {
         return false;
     };
     let ir::InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[hterm] else {
-        if std::env::var_os("CLIF_BCE_DEBUG").is_some() {
+        if crate::tunables::bounds_check_debug() {
             eprintln!("[bce] {:?}: terminator is {:?}", h, func.dfg.insts[hterm].opcode());
         }
         return false;
@@ -242,11 +208,11 @@ fn try_eliminate(func: &mut ir::Function, h: Block) -> bool {
             panic_blocks.insert(b);
             continue;
         }
-        if !is_pure(func, b) {
+        if !block_is_pure(func, b) {
             dbg(h, "impure block");
             return false;
         }
-        let Some(succs) = successors(func, b) else {
+        let Some(succs) = term_successors(func, b) else {
             dbg(h, "region block has a non-jump terminator");
             return false;
         };
@@ -259,7 +225,7 @@ fn try_eliminate(func: &mut ir::Function, h: Block) -> bool {
     }
     // Only the header may leave the loop, and only through its own exit edge.
     for &b in &region {
-        let Some(succs) = successors(func, b) else {
+        let Some(succs) = term_successors(func, b) else {
             dbg(h, "region block has a non-jump terminator (2)");
             return false;
         };
@@ -315,10 +281,7 @@ fn try_eliminate(func: &mut ir::Function, h: Block) -> bool {
                 }
                 _ => {}
             }
-            if used
-                .iter()
-                .any(|a| defined.contains(&func.dfg.resolve_aliases(*a)))
-            {
+            if used.iter().any(|a| defined.contains(&func.dfg.resolve_aliases(*a))) {
                 dbg(h, "loop value escapes");
                 return false;
             }
@@ -332,7 +295,7 @@ fn try_eliminate(func: &mut ir::Function, h: Block) -> bool {
         if region.contains(&b) {
             continue;
         }
-        if successors(func, b).map(|s| s.contains(&h)).unwrap_or(false) {
+        if term_successors(func, b).map(|s| s.contains(&h)).unwrap_or(false) {
             outside.push(b);
         }
     }
@@ -423,7 +386,7 @@ fn try_eliminate(func: &mut ir::Function, h: Block) -> bool {
     if checks.is_empty() {
         return false;
     }
-    if std::env::var_os("CLIF_BCE_DEBUG").is_some() {
+    if crate::tunables::bounds_check_debug() {
         eprintln!("[bce] {:?}: {} checks, region {} blocks", h, checks.len(), region.len());
     }
     let mut hoisted: Vec<Option<Value>> = vec![None; checks.len()];
@@ -547,15 +510,13 @@ fn try_eliminate(func: &mut ir::Function, h: Block) -> bool {
     // would keep their operands (loop-local lengths) alive without a dominator.
     for c in &checks {
         let live = func.layout.blocks().any(|b| {
-            successors(func, b)
-                .map(|s| s.contains(&c.cold) && b != c.cold)
-                .unwrap_or(false)
+            term_successors(func, b).map(|s| s.contains(&c.cold) && b != c.cold).unwrap_or(false)
         });
         if !live && func.layout.is_block_inserted(c.cold) {
             func.layout.remove_block(c.cold);
         }
     }
-    if std::env::var_os("CLIF_BCE_DEBUG").is_some() {
+    if crate::tunables::bounds_check_debug() {
         let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
         match cranelift_codegen::verifier::verify_function(func, &flags) {
             Ok(()) => eprintln!("[bce] {:?}: verifies", h),
@@ -566,12 +527,10 @@ fn try_eliminate(func: &mut ir::Function, h: Block) -> bool {
                 // Write to a private, per-process file created with O_EXCL so a
                 // predictable path in a shared temp dir cannot be redirected by
                 // another user's symlink (CWE-59). Best-effort, debug-only.
-                let path = std::env::temp_dir()
-                    .join(format!("bce_bad-{}.clif", std::process::id()));
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
+                let path =
+                    std::env::temp_dir().join(format!("bce_bad-{}.clif", std::process::id()));
+                if let Ok(mut f) =
+                    std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
                 {
                     use std::io::Write;
                     let _ = f.write_all(out.as_bytes());
@@ -584,7 +543,7 @@ fn try_eliminate(func: &mut ir::Function, h: Block) -> bool {
 
 /// Returns whether any loop changed.
 pub fn run(func: &mut ir::Function) -> bool {
-    let dbg_on = std::env::var_os("CLIF_BCE_DEBUG").is_some();
+    let dbg_on = crate::tunables::bounds_check_debug();
     if dbg_on {
         eprintln!("[bce] fn {} blocks={}", func.name, func.layout.blocks().count());
     }

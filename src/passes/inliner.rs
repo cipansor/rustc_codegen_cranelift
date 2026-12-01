@@ -41,18 +41,9 @@ const INLINE_BUDGET: usize = 512;
 /// Further inlines may draw on [`HOT_BUDGET`] even after the ordinary growth
 /// budget is spent, so a sorting network's per-element swap calls collapse
 /// instead of stopping after the first handful.
-const HOT_CALLS: usize = 1;
+pub const HOT_CALLS: usize = 1;
 /// Extra instruction budget a caller may spend only on hot callees.
 const HOT_BUDGET: usize = 1024;
-
-/// `CLIF_NO_HOT_INLINE` disables the hot-callee budget (bisecting knob).
-fn hot_calls() -> usize {
-    use std::sync::OnceLock;
-    static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| {
-        if std::env::var_os("CLIF_NO_HOT_INLINE").is_some() { usize::MAX } else { HOT_CALLS }
-    })
-}
 
 /// Lower bound on the growth budget, so a tiny wrapper can still absorb callees.
 const MIN_GROWTH: usize = 64;
@@ -76,27 +67,15 @@ pub const MAX_CALLEE_USES: usize = 5;
 pub const TRIVIAL_LEAF_INSTS: usize = 16;
 
 /// `CLIF_INLINE_TRIVIAL_MAX` overrides [`TRIVIAL_LEAF_INSTS`]; used to bisect.
-pub fn trivial_leaf_insts() -> usize {
-    crate::tunables::inline_trivial_max_insts()
-}
 
 /// Default growth budget, as a percentage of the caller's instruction count.
 pub const GROWTH_PCT: usize = 150;
 
 /// `CLIF_INLINE_USES` overrides [`MAX_CALLEE_USES`] (0 disables inlining); used for bisecting.
-fn max_callee_uses() -> usize {
-    crate::tunables::inline_max_uses()
-}
 
 /// `CLIF_INLINE_MAX` overrides [`MAX_CALLEE_INSTS`] (0 disables inlining); used for bisecting.
-pub fn max_callee_insts() -> usize {
-    crate::tunables::inline_max_insts()
-}
 
 /// `CLIF_INLINE_LEAF_MAX` overrides [`MAX_LEAF_INSTS`].
-pub fn max_leaf_insts() -> usize {
-    crate::tunables::inline_leaf_max_insts()
-}
 
 /// Whether `body` contains no call of its own (a leaf).
 ///
@@ -184,8 +163,11 @@ impl<'a> CguInliner<'a> {
         let caller_insts = caller.dfg.num_insts();
         // `CLIF_INLINE_MAX=0` keeps its documented meaning: inlining is off,
         // including the leaf tier, so the knob can still bisect it away.
-        let (max_insts, max_leaf_insts) =
-            if max_callee_insts() == 0 { (0, 0) } else { (max_callee_insts(), max_leaf_insts()) };
+        let (max_insts, max_leaf_insts) = if crate::tunables::inline_max_insts() == 0 {
+            (0, 0)
+        } else {
+            (crate::tunables::inline_max_insts(), crate::tunables::inline_leaf_max_insts())
+        };
         CguInliner {
             bodies,
             self_id,
@@ -204,7 +186,7 @@ impl<'a> CguInliner<'a> {
             hot_budget: HOT_BUDGET,
             // Read the knobs once: `inline` runs per call site and a `std::env`
             // lookup on each is pure overhead.
-            max_uses: max_callee_uses(),
+            max_uses: crate::tunables::inline_max_uses(),
             max_insts,
             max_leaf_insts,
         }
@@ -243,7 +225,7 @@ impl Inline for CguInliner<'_> {
             return InlineCommand::KeepCall;
         };
         // Never inline a function into itself. Inline each callee up to
-        // `max_callee_uses()` times per caller so that hot small callees called
+        // `crate::tunables::inline_max_uses()` times per caller so that hot small callees called
         // several times are still inlined, while the call-graph budget keeps
         // mutual recursion and code-size growth bounded. Trivial leaves are
         // exempt: they are single operations, and a remaining call site costs
@@ -251,11 +233,9 @@ impl Inline for CguInliner<'_> {
         // has no calls of its own.
         let trivial = id != self.self_id
             && crate::tunables::inline_trivial_leaf()
-            && self
-                .bodies
-                .funcs
-                .get(&id)
-                .is_some_and(|e| e.is_leaf && e.func.dfg.num_insts() <= trivial_leaf_insts());
+            && self.bodies.funcs.get(&id).is_some_and(|e| {
+                e.is_leaf && e.func.dfg.num_insts() <= crate::tunables::inline_trivial_max_insts()
+            });
         if id == self.self_id
             || (!trivial && self.inlined.get(&id).is_some_and(|&n| n >= self.max_uses))
         {
@@ -284,7 +264,8 @@ impl Inline for CguInliner<'_> {
         // the ordinary budget cannot cover another copy, let it draw on the hot
         // budget instead. This collapses a sorting network's many small swap
         // calls instead of stopping once the growth budget is spent.
-        let hot = !trivial && self.inlined.get(&id).copied().unwrap_or(0) >= hot_calls();
+        let hot = !trivial
+            && self.inlined.get(&id).copied().unwrap_or(0) >= crate::tunables::hot_inline_budget();
         let use_hot = size > budget && hot && size <= self.hot_budget;
         if size > budget && !use_hot {
             return InlineCommand::KeepCall;

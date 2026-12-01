@@ -12,11 +12,10 @@ use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{self, Block, Inst, InstBuilder, Opcode, Value};
 
+use super::util::icmp_parts;
+
 /// Returns whether a self-recursive linear recurrence was rewritten.
 pub fn run(func: &mut ir::Function) -> bool {
-    if std::env::var_os("CLIF_NO_REC_LOOP").is_some() {
-        return false;
-    }
     let Some(p) = try_match(func) else { return false };
     rewrite(func, p);
     true
@@ -274,15 +273,6 @@ fn sub_const(dfg: &ir::DataFlowGraph, a: Value, n: Value) -> Option<i64> {
         return None;
     }
     iconst_i64(dfg, dfg.resolve_aliases(args[1]))
-}
-
-fn icmp_parts(dfg: &ir::DataFlowGraph, cond: Value) -> Option<(IntCC, Value, Value)> {
-    let cond = dfg.resolve_aliases(cond);
-    let ir::ValueDef::Result(inst, 0) = dfg.value_def(cond) else { return None };
-    let ir::InstructionData::IntCompare { cond: cc, args, .. } = dfg.insts[inst] else {
-        return None;
-    };
-    Some((cc, args[0], args[1]))
 }
 
 fn iconst_i64(dfg: &ir::DataFlowGraph, v: Value) -> Option<i64> {

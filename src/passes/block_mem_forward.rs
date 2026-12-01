@@ -24,10 +24,6 @@ use crate::pass::{Pass, PassCtx};
 pub struct BlockMemForwardPass;
 
 impl Pass for BlockMemForwardPass {
-    fn name(&self) -> &'static str {
-        "block_mem_forward"
-    }
-
     fn run(&mut self, pctx: &mut PassCtx<'_>) -> bool {
         // Predecessor and reverse-postorder are read-only facts about the CFG, so
         // compute them before the mutation loop borrows the function mutably.
@@ -120,7 +116,8 @@ fn forward_block(func: &mut ir::Function, block: ir::Block, entry: Facts) -> (Fa
                 known.clear();
                 continue;
             }
-            let Some(&stored) = func.dfg.insts[inst].arguments(&func.dfg.value_lists).first() else {
+            let Some(&stored) = func.dfg.insts[inst].arguments(&func.dfg.value_lists).first()
+            else {
                 known.clear();
                 continue;
             };
@@ -183,10 +180,7 @@ fn const_i64(func: &ir::Function, v: ir::Value) -> Option<i64> {
 /// Predecessor lists and reverse-postorder for the CFG.
 fn predecessors_and_rpo(
     func: &ir::Function,
-) -> (
-    std::collections::HashMap<ir::Block, Vec<ir::Block>>,
-    Vec<ir::Block>,
-) {
+) -> (std::collections::HashMap<ir::Block, Vec<ir::Block>>, Vec<ir::Block>) {
     use std::collections::{HashMap, HashSet};
     let blocks: Vec<ir::Block> = func.layout.blocks().collect();
     let mut preds: HashMap<ir::Block, Vec<ir::Block>> = HashMap::new();
@@ -233,8 +227,8 @@ fn block_successors(func: &ir::Function, block: ir::Block) -> Vec<ir::Block> {
     let Some(term) = func.layout.last_inst(block) else {
         return out;
     };
-    for dest in func.dfg.insts[term]
-        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+    for dest in
+        func.dfg.insts[term].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
     {
         out.push(dest.block(&func.dfg.value_lists));
     }

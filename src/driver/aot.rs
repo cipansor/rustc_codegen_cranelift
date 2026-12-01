@@ -239,7 +239,7 @@ fn compile_cgu(
         // leaf-ness is computed here, once, instead of on every call site that names it.
         let bodies = crate::passtime::time(crate::passtime::COLLECT, || {
             let collect_max =
-                crate::inliner::max_leaf_insts().max(crate::inliner::max_callee_insts());
+                crate::tunables::inline_leaf_max_insts().max(crate::tunables::inline_max_insts());
             crate::inliner::CguBodies::collect(
                 aot_module
                     .codegened_functions

@@ -180,7 +180,7 @@ pub(crate) fn compile_fn(
     // Inline small callees that live in the same codegen unit before optimizing. Cranelift only
     // provides the mechanics; the heuristic lives in `crate::inliner`.
     if !bodies.is_empty()
-        && std::env::var_os("CLIF_NO_CODEGEN_INLINE").is_none()
+        && crate::tunables::codegen_inline_enabled()
         && crate::tunables::optimize_for_runtime()
     {
         let inliner =
@@ -199,26 +199,6 @@ pub(crate) fn compile_fn(
     // top-tested shape; it then turns the remaining call-bound loops into
     // bottom-tested ones (one branch per iteration instead of a test plus a
     // back-jump).
-    #[cfg(false)]
-    let _clif_guard = {
-        let isa = module.isa();
-        let symbol_name = &codegened_func.symbol_name;
-        let func_clone = context.func.clone();
-        let clif_comments_clone = clif_comments.clone();
-
-        let clif = crate::pretty_clif::format_clif_ir_header(isa, symbol_name);
-        crate::PrintOnPanic(move || {
-            let mut clif = clif.clone();
-            cranelift_codegen::write::decorate_function(
-                &mut &clif_comments_clone,
-                &mut clif,
-                &func_clone,
-            )
-            .unwrap();
-            clif
-        })
-    };
-
     let mut pipeline = crate::PassManager::new();
     // `-C opt-level=0` skips the whole optimisation pipeline for the fastest
     // possible build (runtime performance is sacrificed); higher opt-levels
@@ -560,12 +540,11 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
                     // (i128/f128 bit patterns) has to keep the jump table.
                     const SMALL_SWITCH: usize = 8;
                     let narrow = fx.bcx.func.dfg.value_type(discr).bits() <= 64;
+                    let cases: Vec<_> = targets.iter().map(|(v, b)| (v, fx.get_block(b))).collect();
                     if narrow
-                        && targets.iter().count() <= SMALL_SWITCH
-                        && std::env::var_os("CLIF_NO_SMALL_SWITCH").is_none()
+                        && cases.len() <= SMALL_SWITCH
+                        && crate::tunables::small_switch_enabled()
                     {
-                        let cases: Vec<_> =
-                            targets.iter().map(|(v, b)| (v, fx.get_block(b))).collect();
                         if let Some((last, init)) = cases.split_last() {
                             for &(value, block) in init {
                                 let next = fx.bcx.create_block();
@@ -1115,7 +1094,7 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, cur_block: Block, stmt:
                 // LLVM lowers those to a couple of register moves; a libc
                 // `memcpy` call per element is ~10x slower. Inline the copy as
                 // load/store pairs when the size is a small constant.
-                let const_bytes = crate::unroll::const_of(&fx.bcx.func, count)
+                let const_bytes = crate::passes::util::iconst_bits(&fx.bcx.func, count)
                     .and_then(|c| c.checked_mul(elem_size));
                 match const_bytes {
                     Some(bytes) if bytes != 0 && bytes <= 8 * 8 => {

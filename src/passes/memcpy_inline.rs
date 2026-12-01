@@ -22,10 +22,6 @@ const MAX_BYTES: u64 = 128;
 pub struct MemcpyInlinePass;
 
 impl Pass for MemcpyInlinePass {
-    fn name(&self) -> &'static str {
-        "memcpy_inline"
-    }
-
     fn run(&mut self, pctx: &mut PassCtx<'_>) -> bool {
         let mut changed = false;
         let blocks: Vec<ir::Block> = pctx.ctx.func.layout.blocks().collect();
@@ -35,7 +31,8 @@ impl Pass for MemcpyInlinePass {
                 if pctx.ctx.func.dfg.insts[inst].opcode() != Opcode::Call {
                     continue;
                 }
-                let ir::InstructionData::Call { func_ref, args, .. } = pctx.ctx.func.dfg.insts[inst]
+                let ir::InstructionData::Call { func_ref, args, .. } =
+                    pctx.ctx.func.dfg.insts[inst]
                 else {
                     continue;
                 };
@@ -46,7 +43,7 @@ impl Pass for MemcpyInlinePass {
                 }
                 let args: Vec<ir::Value> = args.as_slice(&pctx.ctx.func.dfg.value_lists).to_vec();
                 let [dst, src, size] = args[..] else { continue };
-                let Some(bytes) = crate::passes::unroll::const_of(&pctx.ctx.func, size) else {
+                let Some(bytes) = super::util::iconst_bits(&pctx.ctx.func, size) else {
                     continue;
                 };
                 let Some(plan) = chunk_plan(bytes) else { continue };
