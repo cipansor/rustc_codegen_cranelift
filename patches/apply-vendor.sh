@@ -1,6 +1,6 @@
 #!/bin/sh
 # Apply the vendor patches. vendor/ holds PRISTINE upstream cranelift
-# (cranelift-codegen 0.137.0, cranelift-object 0.137.0); every modification is a
+# (cranelift-codegen 0.138.0, cranelift-object 0.138.0); every modification is a
 # patch here, expressed against those pristine sources (no renames).
 #
 # Idempotent: a patch that is already applied is skipped.

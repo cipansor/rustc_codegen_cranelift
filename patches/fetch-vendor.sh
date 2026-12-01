@@ -29,9 +29,9 @@ version = "0.0.0"
 edition = "2021"
 
 [dependencies]
-cranelift-codegen = { version = "=0.137.0", default-features = false, features = ["std", "timing", "unwind", "all-native-arch"] }
-cranelift-object = { version = "=0.137.0", default-features = false }
-regalloc2 = "=0.15.3"
+cranelift-codegen = { version = "=0.138.0", default-features = false, features = ["std", "timing", "unwind", "all-native-arch"] }
+cranelift-object = { version = "=0.138.0", default-features = false }
+regalloc2 = "=0.15.2"
 MANIFEST
 printf 'fn main() {}\n' > "$tmp/manifest/src/main.rs"
 
