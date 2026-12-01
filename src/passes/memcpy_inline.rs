@@ -46,7 +46,8 @@ impl Pass for MemcpyInlinePass {
                 let Some(bytes) = super::util::iconst_bits(&pctx.ctx.func, size) else {
                     continue;
                 };
-                let Some(plan) = chunk_plan(bytes) else { continue };
+                let vectors = crate::common::has_baseline_vectors(&*pctx.module);
+                let Some(plan) = chunk_plan(bytes, vectors) else { continue };
                 let mut pos = FuncCursor::new(&mut pctx.ctx.func).at_inst(inst);
                 for (offset, ty) in plan {
                     let val = pos.ins().load(ty, MemFlagsData::new(), src, offset);
@@ -65,17 +66,20 @@ impl Pass for MemcpyInlinePass {
 /// clif's aggregate copies are 40, 56 or 72 bytes as often as they are a clean
 /// multiple of 16 (`Option<Vec>`, `RawTableInner` bookkeeping), and the tail is
 /// what forced the libcall there. `None` for a size not worth inlining.
-fn chunk_plan(bytes: u64) -> Option<Vec<(i32, types::Type)>> {
+fn chunk_plan(bytes: u64, vectors: bool) -> Option<Vec<(i32, types::Type)>> {
     if bytes == 0 || bytes > MAX_BYTES {
         return None;
     }
     let mut plan = Vec::new();
     let mut offset = 0u64;
     let mut left = bytes;
-    while left >= 16 {
-        plan.push((offset as i32, types::I8X16));
-        offset += 16;
-        left -= 16;
+    // A baseline ISA without vector registers (riscv64, arm) cannot lower a
+    // 16-byte move, so those sizes go through the integer chunks below.
+    let chunk = if vectors { 16 } else { 8 };
+    while left >= chunk {
+        plan.push((offset as i32, if vectors { types::I8X16 } else { types::I64 }));
+        offset += chunk;
+        left -= chunk;
     }
     for (size, ty) in [(8, types::I64), (4, types::I32), (2, types::I16), (1, types::I8)] {
         if left >= size {

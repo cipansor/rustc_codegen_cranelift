@@ -163,6 +163,17 @@ pub(crate) fn codegen_icmp_imm(
 /// correct when the ranges cannot overlap: `ptr::copy` must behave like a copy
 /// through a temporary buffer. Overlapping copies therefore stay on
 /// `emit_small_memory_copy`, which loads every chunk before storing any.
+/// Whether the target's baseline ISA lowers 16-byte vector operations.
+///
+/// x86-64 has SSE2, aarch64 has NEON and s390x has the vector facility in its
+/// baseline; baseline riscv64 and arm do not, and asking Cranelift for a
+/// 16-byte load/store or a `splat` there fails in ISLE instead of falling back
+/// to scalar moves.
+pub(crate) fn has_baseline_vectors(module: &dyn Module) -> bool {
+    use target_lexicon::Architecture::*;
+    matches!(module.isa().triple().architecture, X86_64 | Aarch64(_) | S390x)
+}
+
 pub(crate) fn emit_const_copy(
     fx: &mut FunctionCx<'_, '_, '_>,
     dst: Value,
@@ -170,7 +181,12 @@ pub(crate) fn emit_const_copy(
     bytes: u64,
     non_overlapping: bool,
 ) {
-    if non_overlapping && bytes != 0 && bytes % 16 == 0 && bytes <= 64 {
+    if non_overlapping
+        && bytes != 0
+        && bytes % 16 == 0
+        && bytes <= 64
+        && has_baseline_vectors(&*fx.module)
+    {
         // The vector chunks make no alignment claim of their own; the callers
         // pass `MemFlagsData::new()` (unaligned, trapping) at every site.
         let flags = MemFlagsData::new();

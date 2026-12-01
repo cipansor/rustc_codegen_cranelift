@@ -658,7 +658,8 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
             // other widths hit "should be implemented in ISLE").
             let splat_ok = fx.clif_type(lane_ty).is_some()
                 && !matches!(lane_ty.kind(), ty::Float(FloatTy::F16) | ty::Float(FloatTy::F128))
-                && ret.layout().size.bytes() == 16;
+                && ret.layout().size.bytes() == 16
+                && crate::common::has_baseline_vectors(&*fx.module);
             if let Some(half_ty) = simd_half_ty(fx, ret.layout()) {
                 let scalar = value.load_scalar(fx);
                 let splatted = fx.bcx.ins().splat(half_ty, scalar);

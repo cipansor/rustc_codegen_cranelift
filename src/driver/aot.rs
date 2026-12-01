@@ -238,6 +238,12 @@ fn compile_cgu(
         // bound is the larger of the two caps so a leaf-only body is still collected. Each body's
         // leaf-ness is computed here, once, instead of on every call site that names it.
         let bodies = crate::passtime::time(crate::passtime::COLLECT, || {
+            // `compile_fn` skips inlining at `-C opt-level=0` and when the knob
+            // disables it; cloning the bodies first would only cost compile time.
+            if !crate::tunables::optimize_for_runtime() || !crate::tunables::codegen_inline_enabled()
+            {
+                return crate::inliner::CguBodies::default();
+            }
             let collect_max =
                 crate::tunables::inline_leaf_max_insts().max(crate::tunables::inline_max_insts());
             crate::inliner::CguBodies::collect(

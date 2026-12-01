@@ -1,37 +1,56 @@
 #!/bin/sh
 # Populate vendor/ from crates.io.
 #
-# vendor/ is NOT checked in. Only the crates we actually patch are kept:
-# cranelift-codegen, cranelift-object and regalloc2. Everything else is an
-# ordinary crates.io dependency (like upstream cg_clif), so a fresh checkout
-# builds with:
+# vendor/ is NOT checked in, and the build does not use it on its own: Cargo
+# takes cranelift from crates.io exactly like upstream cg_clif, so the LICM and
+# vectorizer passes only exist when `[patch.crates-io]` points at the patched
+# copies. Run both scripts and add the patch section by hand:
 #
-#     ./y.sh build --sysroot cranelift
-#
-# which calls this script (when vendor/ is missing) and then apply-vendor.sh.
+#     ./patches/fetch-vendor.sh
+#     ./patches/apply-vendor.sh
+#     # then in Cargo.toml:
+#     # [patch.crates-io]
+#     # cranelift-codegen = { path = "vendor/cranelift-codegen" }
+#     # cranelift-object = { path = "vendor/cranelift-object" }
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
 
-if [ -d "$root/vendor/cranelift-codegen" ] && [ -d "$root/vendor/cranelift-object" ] \
-   && [ -d "$root/vendor/regalloc2" ]; then
+# The versions are read back from the cached manifests, so bumping a pin
+# invalidates the cache instead of leaving an older copy that the patches no
+# longer match ("cannot apply" with no way out but deleting vendor/ by hand).
+codegen_ver=0.138.0
+object_ver=0.138.0
+regalloc_ver=0.15.2
+
+manifest_version_is() {
+    [ -f "$root/vendor/$1/Cargo.toml" ] \
+        && grep -q "^version = \"$2\"$" "$root/vendor/$1/Cargo.toml"
+}
+
+if manifest_version_is cranelift-codegen "$codegen_ver" \
+   && manifest_version_is cranelift-object "$object_ver" \
+   && manifest_version_is regalloc2 "$regalloc_ver"; then
     echo "[vendor] already present"
     exit 0
+fi
+if [ -d "$root/vendor/cranelift-codegen" ]; then
+    echo "[vendor] cached sources do not match the pins, refetching" >&2
 fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/manifest/src"
-cat > "$tmp/manifest/Cargo.toml" <<'MANIFEST'
+cat > "$tmp/manifest/Cargo.toml" <<MANIFEST
 [package]
 name = "vendor-fetch"
 version = "0.0.0"
 edition = "2021"
 
 [dependencies]
-cranelift-codegen = { version = "=0.138.0", default-features = false, features = ["std", "timing", "unwind", "all-native-arch"] }
-cranelift-object = { version = "=0.138.0", default-features = false }
-regalloc2 = "=0.15.2"
+cranelift-codegen = { version = "=$codegen_ver", default-features = false, features = ["std", "timing", "unwind", "all-native-arch"] }
+cranelift-object = { version = "=$object_ver", default-features = false }
+regalloc2 = "=$regalloc_ver"
 MANIFEST
 printf 'fn main() {}\n' > "$tmp/manifest/src/main.rs"
 
