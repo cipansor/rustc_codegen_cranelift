@@ -4,7 +4,10 @@
 // exist in the user-name table, without an external-function entry.
 static TABLE: [u8; 4] = [10, 20, 30, 40];
 
-#[inline(always)]
+// `#[inline(never)]` keeps rustc's MIR inliner away, so the call survives into
+// CLIF and Cranelift's inliner is the one that has to copy `TABLE` into the
+// caller's symbol table.
+#[inline(never)]
 fn pick(i: usize) -> u8 {
     TABLE[i & 3]
 }

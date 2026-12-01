@@ -94,7 +94,44 @@ const BASE_SYSROOT_SUITE: &[TestCase] = &[
         // other AOT cases run at the default `-C opt-level=0`, where that
         // pipeline is skipped. One codegen unit keeps the helper visible to the
         // inliner instead of being compiled into a separate unit.
-        runner.run_rustc(["example/inline_static.rs", "-Copt-level=3", "-Ccodegen-units=1"]);
+        const FLAGS: [&str; 3] = ["-Copt-level=3", "-Ccodegen-units=1", "example/inline_static.rs"];
+
+        // Checking the values is not enough: the test passes just as well if the
+        // helper is left as a call. `--emit=llvm-ir` makes cg_clif write the
+        // optimised CLIF next to the output (`<crate>.clif/*.opt.clif`), which
+        // shows whether `pick` was inlined and whether `TABLE` made it into the
+        // caller's symbol table. cg_clif never writes the LLVM IR file itself,
+        // so only the dump is of interest here.
+        runner.rustc_command(FLAGS).arg("--emit=llvm-ir").output().unwrap();
+
+        let dump_dir = BUILD_EXAMPLE_OUT_DIR.to_path(&runner.dirs).join("inline_static.clif");
+        let dump = fs::read_dir(&dump_dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                path.to_str().filter(|name| name.ends_with("first_of.opt.clif"))?;
+                Some(fs::read_to_string(path).unwrap())
+            })
+            .next()
+            .expect("no optimised CLIF dump for `first_of`");
+
+        assert!(
+            dump.contains("= symbol "),
+            "`TABLE` never reached `first_of`'s symbol table:\n{dump}"
+        );
+        // The declaration of an unused callee survives inlining, so look for a
+        // call to it rather than for the name.
+        if let Some(callee) = dump.lines().find_map(|line| {
+            let line = line.trim_start();
+            line.contains("::pick)").then(|| line.split('=').next().unwrap().trim())
+        }) {
+            assert!(
+                !dump.contains(&format!("call {callee}")),
+                "`first_of` still calls `pick`, so it was not inlined:\n{dump}"
+            );
+        }
+
+        runner.run_rustc(FLAGS);
         runner.run_out_command("inline_static", &[]);
     }),
     TestCase::custom("aot.powi_libcall_signature", &|runner| {
