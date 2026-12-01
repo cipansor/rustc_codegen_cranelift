@@ -1,20 +1,54 @@
 //! Fuse `sinf(x)` + `cosf(x)` (or `sin`/`cos` for f64) with the same argument
 //! into a single `sincosf`/`sincos` call, as LLVM does. The two libcalls share
 //! the expensive argument reduction, so one `sincosf` is ~30% cheaper than
-//! `sinf` + `cosf`. Only pairs where the sin call's block dominates the cos
-//! call's block are fused, so the `sincosf` call and its two loads are
-//! well-defined at every use of either result.
+//! `sinf` + `cosf`. Only pairs inside one block, with nothing observable
+//! between them, are fused: the fused call computes both results at the first
+//! of the two sites, so a call in between (say `feclearexcept`) would observe
+//! the sine's floating-point exceptions before the reset instead of after it.
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::{
     self, AbiParam, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Type, Value,
 };
 use cranelift_module::{Linkage, Module};
 
+/// Whether the instructions strictly between `a` and `b` (same block) are free
+/// of calls and other effects that could observe or change the floating-point
+/// environment.
+fn has_intervening_effects(func: &ir::Function, a: ir::Inst, b: ir::Inst) -> bool {
+    let Some(block) = func.layout.inst_block(a) else { return true };
+    if func.layout.inst_block(b) != Some(block) {
+        return true;
+    }
+    let (mut found_a, mut found_b, mut between) = (false, false, false);
+    for inst in func.layout.block_insts(block) {
+        if inst == a || inst == b {
+            if inst == a {
+                found_a = true;
+            } else {
+                found_b = true;
+            }
+            if found_a && found_b {
+                return false;
+            }
+            between = true;
+            continue;
+        }
+        if between {
+            let op = func.dfg.insts[inst].opcode();
+            if op.is_call() || op.can_trap() || op.other_side_effects() {
+                return true;
+            }
+        }
+    }
+    // One of the two was not in the block after all.
+    true
+}
+
 /// Returns whether any `sin`/`cos` pair was fused into one `sincos` call.
 pub fn run(
     module: &mut dyn Module,
     func: &mut ir::Function,
-    analyses: &mut crate::analyses::Analyses,
+    _analyses: &mut crate::analyses::Analyses,
 ) -> bool {
     // Apple's libm exports neither `sincos` nor `sincosf`, so fusing there turns
     // a correct call pair into an undefined symbol at link time.
@@ -64,8 +98,6 @@ pub fn run(
         return false;
     }
 
-    let dom = analyses.domtree(func);
-
     // Pair each sin with a cos of the same argument whose block is dominated by
     // the sin's block. Collect pairs first so the DOM tree stays valid.
     let mut used = std::collections::HashSet::new();
@@ -75,7 +107,8 @@ pub fn run(
             !used.contains(ci)
                 && cos.arg == sin.arg
                 && cos.ty == sin.ty
-                && (cos.block == sin.block || dom.dominates(sin.block, cos.block, &func.layout))
+                && cos.block == sin.block
+                && !has_intervening_effects(func, sin.inst, cos.inst)
         }) else {
             continue;
         };

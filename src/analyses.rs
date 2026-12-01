@@ -50,6 +50,12 @@ impl Analyses {
         self.cfg.as_ref().unwrap()
     }
 
+    /// The CFG and dominator tree together, for callers that need both at once.
+    pub fn cfg_and_domtree(&mut self, func: &Function) -> (&ControlFlowGraph, &DominatorTree) {
+        self.ensure_domtree(func);
+        (self.cfg.as_ref().unwrap(), self.domtree.as_ref().unwrap())
+    }
+
     pub fn domtree(&mut self, func: &Function) -> &DominatorTree {
         self.ensure_domtree(func);
         self.domtree.as_ref().unwrap()

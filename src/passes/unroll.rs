@@ -563,24 +563,11 @@ fn narrow_uint_fcvt(func: &mut ir::Function, analyses: &mut crate::analyses::Ana
     if targets.is_empty() {
         return;
     }
-    let single_pred: FxHashMap<ir::Block, ir::Block> = {
-        let cfg = analyses.cfg(func);
-        let mut m = FxHashMap::default();
-        for block in func.layout.blocks() {
-            let mut preds = cfg.pred_iter(block);
-            if let Some(p) = preds.next() {
-                if preds.next().is_none() {
-                    m.insert(block, p.block);
-                }
-            }
-        }
-        m
-    };
-    let dom = analyses.domtree(func);
+    let (cfg, dom) = analyses.cfg_and_domtree(func);
     let dbg = crate::tunables::unroll_debug();
     let mut changed = 0;
     for (inst, x) in targets {
-        let bound = upper_bound(func, &dom, &single_pred, inst, x).or_else(|| local_bound(func, x));
+        let bound = upper_bound(func, cfg, dom, inst, x).or_else(|| local_bound(func, x));
         if dbg {
             eprintln!("[unroll]   fcvt x={x:?} bound={bound:?}");
         }
@@ -624,18 +611,18 @@ fn local_bound(func: &ir::Function, x: Value) -> Option<u64> {
 /// the taken edge dominating the block, return `C` (an upper bound on `x` there).
 fn upper_bound(
     func: &ir::Function,
+    cfg: &cranelift_codegen::flowgraph::ControlFlowGraph,
     dom: &cranelift_codegen::dominator_tree::DominatorTree,
-    single_pred: &FxHashMap<ir::Block, ir::Block>,
     inst: Inst,
     x: Value,
 ) -> Option<u64> {
     let Some(block) = func.layout.inst_block(inst) else { return None };
-    // The bound holds on the edge, so the block must only be reachable through
-    // it. Requiring a single predecessor and that predecessor to sit below the
-    // taken arm rules out a join that the untaken arm also reaches: for
-    // `if x < 7 {} else { f() }` followed by `x as f64`, the conversion's block
-    // is the join and `x < 7` does not hold there.
-    let pred = *single_pred.get(&block)?;
+    // The bound is established on the *edge* from `d` to its taken arm, so
+    // every execution of `block` must have come through it. `d` dominating the
+    // taken arm means the arm is only entered after the test, and the untaken
+    // arm not reaching `block` means the test really took that edge: without
+    // both, `if x < 7 {} else { f() }` followed by `x as f64` would use a bound
+    // that does not hold at the join.
     let mut cur = dom.idom(block);
     while let Some(d) = cur {
         if let Some(term) = func.layout.last_inst(d) {
@@ -647,13 +634,9 @@ fn upper_bound(
                         let taken = blocks[0].block(&func.dfg.value_lists);
                         let nottaken = blocks[1].block(&func.dfg.value_lists);
                         if taken != nottaken
+                            && dom.dominates(d, taken, &func.layout)
                             && dom.dominates(taken, block, &func.layout)
-                            && !dom.dominates(nottaken, block, &func.layout)
-                            && (if taken == block {
-                                pred == d
-                            } else {
-                                pred == taken || dom.dominates(taken, pred, &func.layout)
-                            })
+                            && !reaches(func, cfg, nottaken, block)
                         {
                             if let Some(c) = upper_bound_from_icmp(func, cc, args[0], args[1], x) {
                                 return Some(c);
@@ -666,6 +649,27 @@ fn upper_bound(
         cur = dom.idom(d);
     }
     None
+}
+
+/// Whether `target` is reachable from `start`.
+fn reaches(
+    func: &ir::Function,
+    cfg: &cranelift_codegen::flowgraph::ControlFlowGraph,
+    start: ir::Block,
+    target: ir::Block,
+) -> bool {
+    let mut stack = vec![start];
+    let mut seen: FxHashSet<ir::Block> = FxHashSet::default();
+    while let Some(b) = stack.pop() {
+        if b == target {
+            return true;
+        }
+        if !seen.insert(b) || !func.layout.is_block_inserted(b) {
+            continue;
+        }
+        stack.extend(cfg.succ_iter(b));
+    }
+    false
 }
 
 fn upper_bound_from_icmp(
@@ -1880,7 +1884,7 @@ fn apply(func: &mut ir::Function, plan: &Plan, factor: u64) -> bool {
         // Atoms (`i | 1`) have no closed form to fold over 128 steps; they stay on
         // the small partial factor so the code does not blow up.
         let any_atoms = back.iter().any(|&v| form_of(v).is_some_and(|f| !f.atoms.is_empty()));
-        if pure_body && all_affine && !any_atoms {
+        if pure_body && all_affine && !any_atoms && clone_allowed(func, plan) {
             if let Some(rows) = power(func, plan, &forms, factor) {
                 let rows: Vec<Affine> = rows.into_iter().flatten().collect();
                 apply_reassoc(func, plan, factor, &rows);
@@ -1895,7 +1899,7 @@ fn apply(func: &mut ir::Function, plan: &Plan, factor: u64) -> bool {
         // dependency chain, i.e. a state whose update multiplies itself.
         // Otherwise the clones would duplicate work for nothing, so the
         // narrow fallback below is the better choice.
-        if factor >= 2 && has_carried_multiplies(func, plan, &forms) {
+        if factor >= 2 && clone_allowed(func, plan) && has_carried_multiplies(func, plan, &forms) {
             apply_partial(func, plan, factor, &forms);
             return true;
         }
@@ -2107,6 +2111,14 @@ fn build_guard(
     bound_const: Option<u64>,
 ) -> Value {
     let iv = plan.iv;
+    // `last` is added to the counter as an immediate in the counter's own width,
+    // and an offset that does not fit is masked. The wrap test would then check
+    // the masked value and admit a batch past the bound: a `u32` counter
+    // stepping `0x6000_0000` over four iterations would test `+0x2000_0000`.
+    let width = pos.func.dfg.value_type(iv).bits();
+    if width < 64 && last > (u64::MAX >> (64 - width)) {
+        return pos.ins().iconst(ir::types::I8, Imm64::new(0));
+    }
     // The constant shortcut builds an `I64` limit. A narrower induction value
     // (a `u32` counter in a loop with a constant bound) would make the compare
     // operands disagree in width, so it falls through to the general guard,
