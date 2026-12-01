@@ -26,7 +26,7 @@ pub(crate) enum SysrootKind {
 pub(crate) fn build_sysroot(
     dirs: &Dirs,
     config: &SysrootConfig,
-    clif_dylib_src: &CodegenBackend,
+    cg_clif_dylib_src: &CodegenBackend,
     bootstrap_host_compiler: &Compiler,
     rustup_toolchain_name: Option<&str>,
     target_tuple: String,
@@ -43,12 +43,12 @@ pub(crate) fn build_sysroot(
 
     let is_native = bootstrap_host_compiler.target == target_tuple;
 
-    let clif_dylib_path = match clif_dylib_src {
+    let cg_clif_dylib_path = match cg_clif_dylib_src {
         CodegenBackend::Local(src_path) => {
             // Copy the backend
-            let clif_dylib_path = dist_dir.join("lib").join(src_path.file_name().unwrap());
-            try_hard_link(src_path, &clif_dylib_path);
-            CodegenBackend::Local(clif_dylib_path)
+            let cg_clif_dylib_path = dist_dir.join("lib").join(src_path.file_name().unwrap());
+            try_hard_link(src_path, &cg_clif_dylib_path);
+            CodegenBackend::Local(cg_clif_dylib_path)
         }
         CodegenBackend::Builtin(name) => CodegenBackend::Builtin(name.clone()),
     };
@@ -56,7 +56,7 @@ pub(crate) fn build_sysroot(
     let host = build_sysroot_for_target(
         dirs,
         bootstrap_host_compiler.clone(),
-        &clif_dylib_path,
+        &cg_clif_dylib_path,
         config,
     );
     host.install_into_sysroot(dist_dir);
@@ -70,7 +70,7 @@ pub(crate) fn build_sysroot(
                 bootstrap_target_compiler.set_cross_linker_and_runner();
                 bootstrap_target_compiler
             },
-            &clif_dylib_path,
+            &cg_clif_dylib_path,
             config,
         )
         .install_into_sysroot(dist_dir);
@@ -105,7 +105,7 @@ pub(crate) fn build_sysroot(
                 .env("RUSTC", &bootstrap_host_compiler.rustc)
                 .env("RUSTDOC", &bootstrap_host_compiler.rustdoc);
         }
-        if let CodegenBackend::Builtin(name) = clif_dylib_src {
+        if let CodegenBackend::Builtin(name) = cg_clif_dylib_src {
             build_cargo_wrapper_cmd.env("BUILTIN_BACKEND", name);
         }
         spawn_and_wait(build_cargo_wrapper_cmd);
@@ -155,14 +155,14 @@ static STANDARD_LIBRARY: CargoProject =
 fn build_sysroot_for_target(
     dirs: &Dirs,
     compiler: Compiler,
-    clif_dylib_path: &CodegenBackend,
+    cg_clif_dylib_path: &CodegenBackend,
     config: &SysrootConfig,
 ) -> SysrootTarget {
     match config.sysroot_kind {
         SysrootKind::None => SysrootTarget { tuple: compiler.target, libs: vec![] },
         SysrootKind::Llvm => build_llvm_sysroot_for_target(compiler),
         SysrootKind::Clif => {
-            build_clif_sysroot_for_target(dirs, compiler, clif_dylib_path, config)
+            build_clif_sysroot_for_target(dirs, compiler, cg_clif_dylib_path, config)
         }
     }
 }
@@ -202,7 +202,7 @@ fn build_llvm_sysroot_for_target(compiler: Compiler) -> SysrootTarget {
 fn build_clif_sysroot_for_target(
     dirs: &Dirs,
     mut compiler: Compiler,
-    clif_dylib_path: &CodegenBackend,
+    cg_clif_dylib_path: &CodegenBackend,
     config: &SysrootConfig,
 ) -> SysrootTarget {
     let mut target_libs = SysrootTarget { tuple: compiler.target.clone(), libs: vec![] };
@@ -216,7 +216,7 @@ fn build_clif_sysroot_for_target(
         apply_patches(dirs, "stdlib", &sysroot_src_orig, &STDLIB_SRC.to_path(dirs));
 
         // Cleanup the build dir, but keep the incremental cache for faster
-        // recompilation as it is not affected by changes in clif.
+        // recompilation as it is not affected by changes in cg_clif.
         ensure_empty_dir(&build_dir.join("build"));
     }
 
@@ -225,7 +225,7 @@ fn build_clif_sysroot_for_target(
     if !config.panic_unwind_support {
         rustflags.push("-Cpanic=abort".to_owned());
     }
-    match clif_dylib_path {
+    match cg_clif_dylib_path {
         CodegenBackend::Local(path) => {
             rustflags.push(format!("-Zcodegen-backend={}", path.to_str().unwrap()));
         }
@@ -242,7 +242,7 @@ fn build_clif_sysroot_for_target(
 
     rustflags.push("-Zdisable-incr-comp-backend-caching".to_owned());
 
-    if let Some(prefix) = env::var_os("CLIF_STDLIB_REMAP_PATH_PREFIX") {
+    if let Some(prefix) = env::var_os("CG_CLIF_STDLIB_REMAP_PATH_PREFIX") {
         rustflags.push("--remap-path-prefix".to_owned());
         rustflags.push(format!("library/={}/library", prefix.to_str().unwrap()));
     }
@@ -251,7 +251,7 @@ fn build_clif_sysroot_for_target(
     build_cmd.arg("--profile=dist");
     build_cmd.arg("--features=backtrace panic-unwind");
     build_cmd.arg(format!("-Zroot-dir={}", STDLIB_SRC.to_path(dirs).display()));
-    build_cmd.env("__CARGO_DEFAULT_LIB_METADATA", "clif");
+    build_cmd.env("__CARGO_DEFAULT_LIB_METADATA", "cg_clif");
     if compiler.target.contains("apple") {
         build_cmd.env("CARGO_PROFILE_DIST_SPLIT_DEBUGINFO", "packed");
     }

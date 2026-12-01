@@ -135,7 +135,7 @@ impl<F: Fn() -> String> Drop for PrintOnPanic<F> {
 }
 
 pub struct CraneliftCodegenBackend {
-    // Set by `init` if not already set. (E.g. by clif.)
+    // Set by `init` if not already set. (E.g. by cg_clif.)
     pub config: Option<BackendConfig>,
 }
 
@@ -273,12 +273,12 @@ impl CodegenBackend for CraneliftCodegenBackend {
 
 /// Determine if the Cranelift ir verifier should run.
 ///
-/// Returns true when `-Zverify-llvm-ir` is passed, the `CLIF_ENABLE_VERIFIER` env var is set to
-/// 1 or when clif is compiled with debug assertions enabled or false otherwise.
+/// Returns true when `-Zverify-llvm-ir` is passed, the `CG_CLIF_ENABLE_VERIFIER` env var is set to
+/// 1 or when cg_clif is compiled with debug assertions enabled or false otherwise.
 fn enable_verifier(sess: &Session) -> bool {
     sess.verify_llvm_ir()
         || cfg!(debug_assertions)
-        || env::var("CLIF_ENABLE_VERIFIER").as_deref() == Ok("1")
+        || env::var("CG_CLIF_ENABLE_VERIFIER").as_deref() == Ok("1")
 }
 
 fn target_tuple(sess: &Session) -> target_lexicon::Triple {
@@ -341,7 +341,7 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
         | OptLevel::Size
         | OptLevel::SizeMin
         | OptLevel::Aggressive => {
-            // LLVM maps `-O3` to a speed-only objective; clif used to always
+            // LLVM maps `-O3` to a speed-only objective; cg_clif used to always
             // ask Cranelift for `speed_and_size`, which lets the backend prefer
             // shorter encodings over the fastest ones. `CLIF_OPT_LEVEL`
             // overrides this for experimentation.
@@ -411,6 +411,9 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
     if let target_lexicon::Architecture::X86_64 = target_tuple.architecture {
         if sess.target.features.split(',').any(|feat| feat == "+cmpxchg16b") {
             isa_builder.enable("has_cmpxchg16b").unwrap();
+        }
+    }
+
     // Apply the target's features to the ISA builder. Without this the builder
     // only sees the CPU name, so `+avx2`/`+bmi2`/`+fma` are silently dropped and
     // code that relies on them (`memchr`, `aho-corasick`, `regex`) stays on the

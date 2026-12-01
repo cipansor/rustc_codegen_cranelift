@@ -415,7 +415,7 @@ impl WriteBackendMethods for AotDriver {
             prof,
             dcx.handle(),
             &cgcx.output_filenames,
-            config.emit_ir || crate::pretty_clif::dump_ir_enabled(),
+            config.emit_ir,
             module.module_llvm,
             module.name,
             module.kind,

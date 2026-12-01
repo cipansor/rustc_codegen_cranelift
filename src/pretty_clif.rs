@@ -261,16 +261,7 @@ pub(crate) fn format_clif_ir_header(isa: &dyn TargetIsa, symbol_name: &str) -> S
 }
 
 pub(crate) fn should_write_ir(sess: &Session) -> bool {
-    // `--emit=llvm-ir` is the historical trigger, but clif never writes the
-    // `.ll` file rustc then copies, so that emit type fails the build.
-    // `CLIF_DUMP=1` produces the same dumps from an ordinary compile.
-    sess.opts.output_types.contains_key(&OutputType::LlvmAssembly) || dump_ir_enabled()
-}
-
-/// Whether `CLIF_DUMP` asks for the per-function CLIF dumps.
-pub(crate) fn dump_ir_enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("CLIF_DUMP").is_some())
+    sess.opts.output_types.contains_key(&OutputType::LlvmAssembly)
 }
 
 pub(crate) fn write_ir_file(
@@ -288,18 +279,12 @@ pub(crate) fn write_ir_file(
 
     let clif_file_name = clif_output_dir.join(name);
 
-    let res = std::fs::File::create(&clif_file_name).and_then(|mut file| write(&mut file));
+    let res = std::fs::File::create(clif_file_name).and_then(|mut file| write(&mut file));
     if let Err(err) = res {
-        // Using early_warn as no Session is available here. Name the file: a
-        // failed write leaves a partial dump behind, and tests need to know
-        // which function's dump is incomplete.
+        // Using early_warn as no Session is available here
         let handler =
             rustc_session::EarlyDiagCtxt::new(rustc_session::output::ErrorOutputType::default());
-        handler.early_warn(format!(
-            "error writing ir file {}: {}",
-            clif_file_name.display(),
-            err
-        ));
+        handler.early_warn(format!("error writing ir file: {}", err));
     }
 }
 

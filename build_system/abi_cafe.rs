@@ -18,7 +18,7 @@ static ABI_CAFE: CargoProject = CargoProject::new(ABI_CAFE_REPO.source_dir(), "a
 pub(crate) fn run(
     sysroot_config: &SysrootConfig,
     dirs: &Dirs,
-    clif_dylib: &CodegenBackend,
+    cg_clif_dylib: &CodegenBackend,
     rustup_toolchain_name: Option<&str>,
     bootstrap_host_compiler: &Compiler,
 ) {
@@ -30,7 +30,7 @@ pub(crate) fn run(
     build_sysroot::build_sysroot(
         dirs,
         sysroot_config,
-        clif_dylib,
+        cg_clif_dylib,
         bootstrap_host_compiler,
         rustup_toolchain_name,
         bootstrap_host_compiler.target.clone(),
@@ -40,9 +40,9 @@ pub(crate) fn run(
 
     let pairs: &[_] =
         if cfg!(not(any(target_os = "macos", all(target_os = "windows", target_env = "msvc")))) {
-            &["rustc_calls_clif", "clif_calls_rustc", "clif_calls_cc", "cc_calls_clif"]
+            &["rustc_calls_cgclif", "cgclif_calls_rustc", "cgclif_calls_cc", "cc_calls_cgclif"]
         } else {
-            &["rustc_calls_clif", "clif_calls_rustc"]
+            &["rustc_calls_cgclif", "cgclif_calls_rustc"]
         };
 
     let mut cmd = ABI_CAFE.run(bootstrap_host_compiler, dirs);
@@ -60,12 +60,12 @@ pub(crate) fn run(
     }
 
     cmd.arg("--add-rustc-codegen-backend");
-    match clif_dylib {
+    match cg_clif_dylib {
         CodegenBackend::Local(path) => {
-            cmd.arg(format!("clif:{}", path.display()));
+            cmd.arg(format!("cgclif:{}", path.display()));
         }
         CodegenBackend::Builtin(name) => {
-            cmd.arg(format!("clif:{name}"));
+            cmd.arg(format!("cgclif:{name}"));
         }
     }
 

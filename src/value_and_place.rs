@@ -893,7 +893,7 @@ pub(crate) fn assert_assignable<'tcx>(
     limit: usize,
 ) {
     if limit == 0 {
-        // assert_assignable exists solely to catch bugs in clif. it isn't necessary for
+        // assert_assignable exists solely to catch bugs in cg_clif. it isn't necessary for
         // soundness. don't attempt to check deep types to avoid exponential behavior in certain
         // cases.
         return;

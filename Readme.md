@@ -1,6 +1,6 @@
 # Cranelift codegen backend for rust
 
-The goal of this project is to create an alternative codegen backend for the rust compiler based on the [Cranelift](https://github.com/bytecodealliance/wasmtime) code generator (vendored under `vendor/` as the `cranelift-*` crates).
+The goal of this project is to create an alternative codegen backend for the rust compiler based on [Cranelift](https://github.com/bytecodealliance/wasmtime/blob/main/cranelift).
 This has the potential to improve compilation times in debug mode.
 If your project doesn't use any of the things listed under "Not yet supported", it should work fine.
 If not please open an issue.
@@ -37,7 +37,7 @@ Once it is installed, you can enable it with one of the following approaches:
 
 You can also download a pre-built version from the [releases] page.
 Extract the `dist` directory in the archive anywhere you want.
-If you want to use `cargo cranelift build` instead of having to specify the full path to the `cargo-cranelift` executable, you can add the `bin` subdirectory of the extracted `dist` directory to your `PATH`.
+If you want to use `cargo clif build` instead of having to specify the full path to the `cargo-clif` executable, you can add the `bin` subdirectory of the extracted `dist` directory to your `PATH`.
 (tutorial [for Windows](https://stackoverflow.com/a/44272417), and [for Linux/MacOS](https://unix.stackexchange.com/questions/26047/how-to-correctly-add-a-path-to-path/26059#26059)).
 
 [releases]: https://github.com/rust-lang/rustc_codegen_cranelift/releases/tag/dev
@@ -85,12 +85,12 @@ Not all targets are available as rustup component for nightly. See notes in the 
 
 rustc_codegen_cranelift can be used as a near-drop-in replacement for `cargo build` or `cargo run` for existing projects.
 
-Assuming `$cranelift_dir` is the directory you cloned this repo into and you followed the instructions (`y.sh prepare` and `y.sh build` or `test.sh`).
+Assuming `$cg_clif_dir` is the directory you cloned this repo into and you followed the instructions (`y.sh prepare` and `y.sh build` or `test.sh`).
 
 In the directory with your project (where you can do the usual `cargo build`), run:
 
 ```bash
-$cranelift_dir/dist/cargo-cranelift build
+$cg_clif_dir/dist/cargo-clif build
 ```
 
 This will build your project with rustc_codegen_cranelift instead of the usual LLVM backend.
@@ -110,8 +110,12 @@ See [rustc_testing.md](docs/rustc_testing.md).
 
 Licensed under either of
 
-  * Apache License, Version 2.0 ([LICENSE](LICENSE) or
+  * Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
     http://www.apache.org/licenses/LICENSE-2.0)
+  * MIT license ([LICENSE-MIT](LICENSE-MIT) or
+    http://opensource.org/licenses/MIT)
+
+at your option.
 
 ### Contribution
 

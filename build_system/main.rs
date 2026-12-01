@@ -195,7 +195,7 @@ fn main() {
     env::set_var("RUSTC", "rustc_should_be_set_explicitly");
     env::set_var("RUSTDOC", "rustdoc_should_be_set_explicitly");
 
-    let clif_dylib = if let Some(name) = use_backend {
+    let cg_clif_dylib = if let Some(name) = use_backend {
         CodegenBackend::Builtin(name)
     } else {
         CodegenBackend::Local(build_backend::build_backend(
@@ -215,7 +215,7 @@ fn main() {
                 &sysroot_config,
                 use_unstable_features,
                 &skip_tests.iter().map(|test| &**test).collect::<Vec<_>>(),
-                &clif_dylib,
+                &cg_clif_dylib,
                 &bootstrap_host_compiler,
                 rustup_toolchain_name.as_deref(),
                 target_tuple.clone(),
@@ -229,7 +229,7 @@ fn main() {
             abi_cafe::run(
                 &sysroot_config,
                 &dirs,
-                &clif_dylib,
+                &cg_clif_dylib,
                 rustup_toolchain_name.as_deref(),
                 &bootstrap_host_compiler,
             );
@@ -238,7 +238,7 @@ fn main() {
             build_sysroot::build_sysroot(
                 &dirs,
                 &sysroot_config,
-                &clif_dylib,
+                &cg_clif_dylib,
                 &bootstrap_host_compiler,
                 rustup_toolchain_name.as_deref(),
                 target_tuple,
@@ -248,7 +248,7 @@ fn main() {
             let compiler = build_sysroot::build_sysroot(
                 &dirs,
                 &sysroot_config,
-                &clif_dylib,
+                &cg_clif_dylib,
                 &bootstrap_host_compiler,
                 rustup_toolchain_name.as_deref(),
                 target_tuple,

@@ -6,7 +6,7 @@ use crate::rustc_info::get_file_name;
 use crate::shared_utils::{rustflags_from_env, rustflags_to_cmd_env};
 use crate::utils::{CargoProject, Compiler, LogGroup};
 
-static CLIF: CargoProject = CargoProject::new(RelPath::source("."), "clif");
+static CG_CLIF: CargoProject = CargoProject::new(RelPath::source("."), "cg_clif");
 
 pub(crate) fn build_backend(
     dirs: &Dirs,
@@ -16,7 +16,7 @@ pub(crate) fn build_backend(
 ) -> PathBuf {
     let _group = LogGroup::guard("Build backend");
 
-    let mut cmd = CLIF.build(bootstrap_host_compiler, dirs);
+    let mut cmd = CG_CLIF.build(bootstrap_host_compiler, dirs);
 
     let mut rustflags = rustflags_from_env("RUSTFLAGS");
     rustflags.push("-Zallow-features=rustc_private,f16,f128".to_owned());
@@ -27,7 +27,7 @@ pub(crate) fn build_backend(
         cmd.env("CARGO_BUILD_INCREMENTAL", "true");
     }
 
-    if env::var("CLIF_EXPENSIVE_CHECKS").is_ok() {
+    if env::var("CG_CLIF_EXPENSIVE_CHECKS").is_ok() {
         // Enabling debug assertions implicitly enables the clif ir verifier
         cmd.env("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS", "true");
         cmd.env("CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS", "true");
@@ -46,7 +46,7 @@ pub(crate) fn build_backend(
     eprintln!("[BUILD] rustc_codegen_cranelift");
     crate::utils::spawn_and_wait(cmd);
 
-    CLIF
+    CG_CLIF
         .target_dir(dirs)
         .join(&bootstrap_host_compiler.target)
         .join("release")

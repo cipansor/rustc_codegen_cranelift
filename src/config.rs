@@ -1,4 +1,4 @@
-/// Configuration of clif as passed in through `-Cllvm-args` and various env vars.
+/// Configuration of cg_clif as passed in through `-Cllvm-args` and various env vars.
 #[derive(Debug)]
 pub struct BackendConfig {
     /// Should the crate be AOT compiled or JIT executed.
@@ -8,7 +8,7 @@ pub struct BackendConfig {
 
     /// When JIT mode is enable pass these arguments to the program.
     ///
-    /// Defaults to the value of `CLIF_JIT_ARGS`.
+    /// Defaults to the value of `CG_CLIF_JIT_ARGS`.
     pub jit_args: Vec<String>,
 }
 
@@ -17,11 +17,11 @@ impl BackendConfig {
     pub fn from_opts(opts: &[String]) -> Result<Self, String> {
         let mut config = BackendConfig {
             jit_mode: false,
-            jit_args: match std::env::var("CLIF_JIT_ARGS") {
+            jit_args: match std::env::var("CG_CLIF_JIT_ARGS") {
                 Ok(args) => args.split(' ').map(|arg| arg.to_string()).collect(),
                 Err(std::env::VarError::NotPresent) => vec![],
                 Err(std::env::VarError::NotUnicode(s)) => {
-                    panic!("CLIF_JIT_ARGS not unicode: {:?}", s);
+                    panic!("CG_CLIF_JIT_ARGS not unicode: {:?}", s);
                 }
             },
         };
@@ -29,7 +29,7 @@ impl BackendConfig {
         for opt in opts {
             if opt.starts_with("-import-instr-limit") {
                 // Silently ignore -import-instr-limit. It is set by rust's build system even when
-                // testing clif.
+                // testing cg_clif.
                 continue;
             }
             match &**opt {

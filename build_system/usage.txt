@@ -1,4 +1,4 @@
-The build system of clif.
+The build system of cg_clif.
 
 USAGE:
     ./y.sh prepare [--out-dir DIR] [--download-dir DIR]
