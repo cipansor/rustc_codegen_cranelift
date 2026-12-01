@@ -9,9 +9,10 @@
 #     ./patches/apply-vendor.sh
 #     ./y.sh build
 #
-# `build_backend` passes `--config patch.crates-io.<crate>.path=vendor/<crate>`
-# for every vendored crate it finds, so the patched copies are used from then
-# on; delete vendor/ to go back to the registry sources.
+# `build_backend` adds a `paths` override for every vendored crate it finds, so
+# the patched copies are used from then on without touching `Cargo.lock` (a
+# `[patch]` section would change the resolved sources and `--locked` would
+# refuse the build). Delete vendor/ to go back to the registry sources.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
