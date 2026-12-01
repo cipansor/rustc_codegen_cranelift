@@ -89,7 +89,14 @@ const BASE_SYSROOT_SUITE: &[TestCase] = &[
         &[],
     ),
     TestCase::build_bin_and_run("aot.float-minmax-pass", "example/float-minmax-pass.rs", &[]),
-    TestCase::build_bin_and_run("aot.inline_static", "example/inline_static.rs", &[]),
+    TestCase::custom("aot.inline_static", &|runner| {
+        // The inliner belongs to the runtime optimisation pipeline, and the
+        // other AOT cases run at the default `-C opt-level=0`, where that
+        // pipeline is skipped. One codegen unit keeps the helper visible to the
+        // inliner instead of being compiled into a separate unit.
+        runner.run_rustc(["example/inline_static.rs", "-Copt-level=3", "-Ccodegen-units=1"]);
+        runner.run_out_command("inline_static", &[]);
+    }),
     TestCase::custom("aot.powi_libcall_signature", &|runner| {
         let mut cmd = runner.rustc_command(["example/powi-libcall-signature.rs"]);
         let output = cmd.output().unwrap();
