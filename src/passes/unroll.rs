@@ -631,14 +631,17 @@ fn upper_bound(
                     if let ir::InstructionData::IntCompare { cond: cc, args, .. } =
                         func.dfg.insts[ci]
                     {
-                        let taken = blocks[0].block(&func.dfg.value_lists);
-                        let nottaken = blocks[1].block(&func.dfg.value_lists);
-                        if taken != nottaken
-                            && dom.dominates(d, taken, &func.layout)
-                            && dom.dominates(taken, block, &func.layout)
-                            && !reaches(func, cfg, nottaken, block)
-                        {
-                            if let Some(c) = upper_bound_from_icmp(func, cc, args[0], args[1], x) {
+                        // Only a branch that compares `x` against a constant can
+                        // bound the conversion; test that before walking the CFG
+                        // (which is skipped entirely for unrelated branches).
+                        if let Some(c) = upper_bound_from_icmp(func, cc, args[0], args[1], x) {
+                            let taken = blocks[0].block(&func.dfg.value_lists);
+                            let nottaken = blocks[1].block(&func.dfg.value_lists);
+                            if taken != nottaken
+                                && dom.dominates(d, taken, &func.layout)
+                                && dom.dominates(taken, block, &func.layout)
+                                && !reaches(func, cfg, nottaken, block)
+                            {
                                 return Some(c);
                             }
                         }

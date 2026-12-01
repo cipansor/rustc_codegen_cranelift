@@ -11,37 +11,10 @@ use cranelift_codegen::ir::{
 };
 use cranelift_module::{Linkage, Module};
 
-/// Whether the instructions strictly between `a` and `b` (same block) are free
-/// of calls and other effects that could observe or change the floating-point
-/// environment.
-fn has_intervening_effects(func: &ir::Function, a: ir::Inst, b: ir::Inst) -> bool {
-    let Some(block) = func.layout.inst_block(a) else { return true };
-    if func.layout.inst_block(b) != Some(block) {
-        return true;
-    }
-    let (mut found_a, mut found_b, mut between) = (false, false, false);
-    for inst in func.layout.block_insts(block) {
-        if inst == a || inst == b {
-            if inst == a {
-                found_a = true;
-            } else {
-                found_b = true;
-            }
-            if found_a && found_b {
-                return false;
-            }
-            between = true;
-            continue;
-        }
-        if between {
-            let op = func.dfg.insts[inst].opcode();
-            if op.is_call() || op.can_trap() || op.other_side_effects() {
-                return true;
-            }
-        }
-    }
-    // One of the two was not in the block after all.
-    true
+/// Whether an instruction can observe or change the floating-point environment,
+/// i.e. whether the fused call must not be moved across it.
+fn is_effectful(op: ir::Opcode) -> bool {
+    op.is_call() || op.can_trap() || op.other_side_effects()
 }
 
 /// Returns whether any `sin`/`cos` pair was fused into one `sincos` call.
@@ -65,6 +38,18 @@ pub fn run(
         arg: Value,
         result: Value,
         ty: Type,
+        /// Index of the call in its block, and the number of effectful
+        /// instructions before it. Two calls can only be fused when the later
+        /// one's count is exactly one more than the earlier one's, i.e. when
+        /// the earlier call is the only effect between them.
+        pos: usize,
+        effects_before: usize,
+    }
+
+    /// Whether `b` (in `a`'s block) follows `a` with nothing effectful between.
+    fn adjacent(a: &Site, b: &Site) -> bool {
+        let (first, second) = if a.pos < b.pos { (a, b) } else { (b, a) };
+        second.pos != first.pos && second.effects_before == first.effects_before + 1
     }
     // Collect sin/cos call sites. Discovery only reads the layout, so iterate it
     // directly rather than snapshotting the block/instruction lists into `Vec`s
@@ -72,7 +57,15 @@ pub fn run(
     let mut sins: Vec<Site> = vec![];
     let mut coss: Vec<Site> = vec![];
     for block in func.layout.blocks() {
+        let (mut pos, mut effects_before) = (0usize, 0usize);
         for inst in func.layout.block_insts(block) {
+            let op = func.dfg.insts[inst].opcode();
+            let this_pos = pos;
+            let these_effects = effects_before;
+            pos += 1;
+            if is_effectful(op) {
+                effects_before += 1;
+            }
             let ir::InstructionData::Call { func_ref, args, .. } = func.dfg.insts[inst] else {
                 continue;
             };
@@ -90,6 +83,8 @@ pub fn run(
                 arg: func.dfg.resolve_aliases(arg0),
                 result,
                 ty: func.dfg.value_type(arg0),
+                pos: this_pos,
+                effects_before: these_effects,
             };
             if is_sin { sins.push(site) } else { coss.push(site) }
         }
@@ -108,7 +103,7 @@ pub fn run(
                 && cos.arg == sin.arg
                 && cos.ty == sin.ty
                 && cos.block == sin.block
-                && !has_intervening_effects(func, sin.inst, cos.inst)
+                && adjacent(sin, cos)
         }) else {
             continue;
         };
