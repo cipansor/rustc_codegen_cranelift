@@ -96,41 +96,60 @@ const BASE_SYSROOT_SUITE: &[TestCase] = &[
         // inliner instead of being compiled into a separate unit.
         const FLAGS: [&str; 3] = ["-Copt-level=3", "-Ccodegen-units=1", "example/inline_static.rs"];
 
-        // Checking the values is not enough: the test passes just as well if the
-        // helper is left as a call. `--emit=llvm-ir` makes cg_clif write the
-        // optimised CLIF next to the output (`<crate>.clif/*.opt.clif`), which
-        // shows whether `pick` was inlined and whether `TABLE` made it into the
-        // caller's symbol table. cg_clif never writes the LLVM IR file itself,
-        // so only the dump is of interest here.
-        runner.rustc_command(FLAGS).arg("--emit=llvm-ir").output().unwrap();
+        if runner.uses_cg_clif {
+            // Checking the values is not enough: the test passes just as well if
+            // the helper is left as a call. `--emit=llvm-ir` makes cg_clif write
+            // the optimised CLIF next to the output (`<crate>.clif/*.opt.clif`),
+            // which shows whether `pick` was inlined and whether `TABLE` made it
+            // into the caller's symbol table. cg_clif writes the dump but never
+            // the LLVM IR file, so a failing status is expected and only
+            // reported if the dump itself is missing.
+            let output = runner
+                .rustc_command(FLAGS)
+                .arg("--emit=llvm-ir")
+                .output()
+                .expect("failed to run rustc for the CLIF dump");
 
-        let dump_dir = BUILD_EXAMPLE_OUT_DIR.to_path(&runner.dirs).join("inline_static.clif");
-        let dump = fs::read_dir(&dump_dir)
-            .unwrap()
-            .filter_map(|entry| {
-                let path = entry.unwrap().path();
-                path.to_str().filter(|name| name.ends_with("first_of.opt.clif"))?;
-                Some(fs::read_to_string(path).unwrap())
-            })
-            .next()
-            .expect("no optimised CLIF dump for `first_of`");
+            let dump_dir = BUILD_EXAMPLE_OUT_DIR.to_path(&runner.dirs).join("inline_static.clif");
+            let dump = fs::read_dir(&dump_dir).ok().and_then(|entries| {
+                entries
+                    .filter_map(|entry| {
+                        let path = entry.unwrap().path();
+                        path.to_str().filter(|name| name.ends_with("first_of.opt.clif"))?;
+                        Some(fs::read_to_string(path).unwrap())
+                    })
+                    .next()
+            });
+            let Some(dump) = dump else {
+                panic!(
+                    "no optimised CLIF dump for `first_of` in {}\n\
+                     rustc {:?}\n\
+                     stderr:\n{}",
+                    dump_dir.display(),
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            };
 
-        assert!(
-            dump.contains("= symbol "),
-            "`TABLE` never reached `first_of`'s symbol table:\n{dump}"
-        );
-        // The declaration of an unused callee survives inlining, so look for a
-        // call to it rather than for the name.
-        if let Some(callee) = dump.lines().find_map(|line| {
-            let line = line.trim_start();
-            line.contains("::pick)").then(|| line.split('=').next().unwrap().trim())
-        }) {
             assert!(
-                !dump.contains(&format!("call {callee}")),
-                "`first_of` still calls `pick`, so it was not inlined:\n{dump}"
+                dump.contains("= symbol "),
+                "`TABLE` never reached `first_of`'s symbol table:\n{dump}"
             );
+            // The declaration of an unused callee survives inlining, so look
+            // for a call to it rather than for the name.
+            if let Some(callee) = dump.lines().find_map(|line| {
+                let line = line.trim_start();
+                line.contains("::pick)").then(|| line.split('=').next().unwrap().trim())
+            }) {
+                assert!(
+                    !dump.contains(&format!("call {callee}")),
+                    "`first_of` still calls `pick`, so it was not inlined:\n{dump}"
+                );
+            }
         }
 
+        // With the LLVM backend only the values are checked: it has no CLIF to
+        // inspect, and the example must still build and run under it.
         runner.run_rustc(FLAGS);
         runner.run_out_command("inline_static", &[]);
     }),
@@ -504,6 +523,11 @@ pub(crate) fn run_tests(
         get_default_sysroot(&bootstrap_host_compiler.rustc).join("lib/rustlib/src/rust");
     assert!(stdlib_source.exists());
 
+    // `--use-backend llvm` runs the same tests through rustc's LLVM backend to
+    // check that the expectations hold for it too; that backend writes LLVM IR
+    // instead of the CLIF dumps some tests inspect.
+    let uses_cg_clif = !matches!(cg_clif_dylib, CodegenBackend::Builtin(name) if name == "llvm");
+
     if config::get_bool("testsuite.no_sysroot") && !skip_tests.contains(&"testsuite.no_sysroot") {
         let target_compiler = build_sysroot::build_sysroot(
             dirs,
@@ -522,6 +546,7 @@ pub(crate) fn run_tests(
             skip_tests,
             bootstrap_host_compiler.target == target_tuple,
             stdlib_source.clone(),
+            uses_cg_clif,
         );
 
         let path = BUILD_EXAMPLE_OUT_DIR.to_path(dirs);
@@ -555,6 +580,7 @@ pub(crate) fn run_tests(
             skip_tests,
             bootstrap_host_compiler.target == target_tuple,
             stdlib_source,
+            uses_cg_clif,
         );
 
         if run_base_sysroot {
@@ -576,6 +602,10 @@ pub(crate) fn run_tests(
 
 struct TestRunner<'a> {
     is_native: bool,
+    /// Whether the codegen backend under test is cg_clif itself rather than
+    /// rustc's LLVM backend (`./y.sh test --use-backend llvm`), which does not
+    /// write a CLIF dump.
+    uses_cg_clif: bool,
     jit_supported: bool,
     panic_unwind_support: bool,
     skip_tests: &'a [&'a str],
@@ -593,6 +623,7 @@ impl<'a> TestRunner<'a> {
         skip_tests: &'a [&'a str],
         is_native: bool,
         stdlib_source: PathBuf,
+        uses_cg_clif: bool,
     ) -> Self {
         target_compiler.rustflags.extend(rustflags_from_env("RUSTFLAGS"));
         target_compiler.rustdocflags.extend(rustflags_from_env("RUSTDOCFLAGS"));
@@ -602,6 +633,7 @@ impl<'a> TestRunner<'a> {
 
         Self {
             is_native,
+            uses_cg_clif,
             jit_supported,
             panic_unwind_support,
             skip_tests,
