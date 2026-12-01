@@ -1,3 +1,3 @@
-//! Various optimizations specific to cg_clif
+//! Various optimizations specific to clif
 
 pub(crate) mod peephole;

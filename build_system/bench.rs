@@ -48,15 +48,15 @@ pub(crate) fn benchmark(dirs: &Dirs, compiler: &Compiler) {
         .to_str()
         .unwrap()
         .to_owned();
-    let raytracer_cg_clif = dirs
+    let raytracer_clif = dirs
         .build_dir
-        .join(get_file_name(&compiler.rustc, "raytracer_cg_clif", "bin"))
+        .join(get_file_name(&compiler.rustc, "raytracer_clif", "bin"))
         .to_str()
         .unwrap()
         .to_owned();
-    let raytracer_cg_clif_opt = dirs
+    let raytracer_clif_opt = dirs
         .build_dir
-        .join(get_file_name(&compiler.rustc, "raytracer_cg_clif_opt", "bin"))
+        .join(get_file_name(&compiler.rustc, "raytracer_clif_opt", "bin"))
         .to_str()
         .unwrap()
         .to_owned();
@@ -72,14 +72,14 @@ pub(crate) fn benchmark(dirs: &Dirs, compiler: &Compiler) {
         target_dir = target_dir.display(),
     );
     let clif_build_cmd = format!(
-        "RUSTC={rustc_clif} CARGO_ENCODED_RUSTFLAGS=\"{rustflags}\" {cargo_clif} build --manifest-path {manifest_path} --target-dir {target_dir} && (rm {raytracer_cg_clif} || true) && ln {target_dir}/debug/main {raytracer_cg_clif}",
+        "RUSTC={rustc_clif} CARGO_ENCODED_RUSTFLAGS=\"{rustflags}\" {cargo_clif} build --manifest-path {manifest_path} --target-dir {target_dir} && (rm {raytracer_clif} || true) && ln {target_dir}/debug/main {raytracer_clif}",
         cargo_clif = cargo_clif.display(),
         rustc_clif = rustc_clif.display(),
         manifest_path = manifest_path.display(),
         target_dir = target_dir.display(),
     );
     let clif_build_opt_cmd = format!(
-        "RUSTC={rustc_clif} CARGO_ENCODED_RUSTFLAGS=\"{rustflags}\" CARGO_BUILD_INCREMENTAL=true {cargo_clif} build --manifest-path {manifest_path} --target-dir {target_dir} --release && (rm {raytracer_cg_clif_opt} || true) && ln {target_dir}/release/main {raytracer_cg_clif_opt}",
+        "RUSTC={rustc_clif} CARGO_ENCODED_RUSTFLAGS=\"{rustflags}\" CARGO_BUILD_INCREMENTAL=true {cargo_clif} build --manifest-path {manifest_path} --target-dir {target_dir} --release && (rm {raytracer_clif_opt} || true) && ln {target_dir}/release/main {raytracer_clif_opt}",
         cargo_clif = cargo_clif.display(),
         rustc_clif = rustc_clif.display(),
         manifest_path = manifest_path.display(),
@@ -118,8 +118,8 @@ pub(crate) fn benchmark(dirs: &Dirs, compiler: &Compiler) {
         None,
         &[
             ("build/raytracer_cg_llvm", &raytracer_cg_llvm),
-            ("build/raytracer_cg_clif", &raytracer_cg_clif),
-            ("build/raytracer_cg_clif_opt", &raytracer_cg_clif_opt),
+            ("build/raytracer_clif", &raytracer_clif),
+            ("build/raytracer_clif_opt", &raytracer_clif_opt),
         ],
         &bench_run_markdown,
     );

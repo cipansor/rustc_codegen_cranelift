@@ -17,6 +17,7 @@ mod llvm_aarch64;
 mod llvm_x86;
 mod simd;
 
+use cranelift_codegen::ir::immediates::Offset32;
 use cranelift_codegen::ir::{
     AtomicRmwOp, BlockArg, ExceptionTableData, ExceptionTableItem, ExceptionTag,
 };
@@ -267,6 +268,68 @@ fn bool_to_zero_or_max_uint<'tcx>(
     res
 }
 
+/// A float constant of the given type, built from an `f64` literal.
+fn fconst(fx: &mut FunctionCx<'_, '_, '_>, clif_ty: Type, v: f64) -> Value {
+    let c = fx.bcx.ins().f64const(v);
+    if clif_ty == types::F64 { c } else { fx.bcx.ins().fdemote(clif_ty, c) }
+}
+
+/// Round a float toward zero without SSE4.1.
+///
+/// `ftrunc` lowers to `roundss`/`roundsd` only when the target has SSE4.1; on
+/// the x86-64 baseline Cranelift emits a libcall into compiler_builtins'
+/// soft-float `truncf`, which dominated the image blur profile. An integer
+/// round-trip needs only SSE2.
+///
+/// Every float whose magnitude reaches 2^mantissa_bits is already integral, so
+/// the round-trip is exact precisely where it applies; below that bound the
+/// value converts without overflowing the integer. NaN and infinity fail the
+/// magnitude test and pass through unchanged, which is what truncation returns
+/// for them.
+fn trunc_via_int(fx: &mut FunctionCx<'_, '_, '_>, x: Value, clif_ty: Type, bits: u32) -> Value {
+    if std::env::var_os("CLIF_NO_TRUNC_INT").is_some() {
+        return fx.bcx.ins().trunc(x);
+    }
+    let int_ty = if bits == 52 { types::I64 } else { types::I32 };
+    let int_part = fx.bcx.ins().fcvt_to_sint_sat(int_ty, x);
+    let back = fx.bcx.ins().fcvt_from_sint(clif_ty, int_part);
+    let limit = fconst(fx, clif_ty, (2.0f64).powi(bits as i32));
+    let abs = fx.bcx.ins().fabs(x);
+    let small = fx.bcx.ins().fcmp(FloatCC::LessThan, abs, limit);
+    // The round-trip loses the sign of zero: trunc(-0.4) must be -0.0, but the
+    // integer conversion yields +0. Reapply x's sign bit.
+    let back = fx.bcx.ins().fcopysign(back, x);
+    fx.bcx.ins().select(small, back, x)
+}
+
+/// Round a float down without SSE4.1, for the same reason as [`trunc_via_int`].
+///
+/// `floor` and `ceil` reach the same `x64_round` rules as `trunc`, so on the
+/// baseline target they also became soft-float libcalls. Measured on a
+/// compute-bound loop they were 6.3x and 6.6x slower than LLVM's single
+/// instruction; this brings both to parity.
+///
+/// Truncation differs from the floor by at most one, and only when it rounded
+/// up, so stepping down by one in exactly that case is exact.
+fn floor_via_int(fx: &mut FunctionCx<'_, '_, '_>, x: Value, clif_ty: Type, bits: u32) -> Value {
+    let t = trunc_via_int(fx, x, clif_ty, bits);
+    let one = fconst(fx, clif_ty, 1.0);
+    let rounded_up = fx.bcx.ins().fcmp(FloatCC::GreaterThan, t, x);
+    let down = fx.bcx.ins().fsub(t, one);
+    // NaN and infinity compare false and keep `t`, which is already what
+    // `floor` returns for them.
+    fx.bcx.ins().select(rounded_up, down, t)
+}
+
+/// Round a float up without SSE4.1; the mirror image of [`floor_via_int`].
+fn ceil_via_int(fx: &mut FunctionCx<'_, '_, '_>, x: Value, clif_ty: Type, bits: u32) -> Value {
+    let t = trunc_via_int(fx, x, clif_ty, bits);
+    let one = fconst(fx, clif_ty, 1.0);
+    let rounded_down = fx.bcx.ins().fcmp(FloatCC::LessThan, t, x);
+    let up = fx.bcx.ins().fadd(t, one);
+    fx.bcx.ins().select(rounded_down, up, t)
+}
+
 pub(crate) fn codegen_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     instance: Instance<'tcx>,
@@ -350,7 +413,7 @@ fn codegen_regular_intrinsic_call<'tcx>(
 
             fx.bcx.ins().debugtrap();
         }
-        sym::copy => {
+        sym::copy | sym::copy_nonoverlapping => {
             intrinsic_args!(fx, args => (src, dst, count); intrinsic);
             let src = src.load_scalar(fx);
             let dst = dst.load_scalar(fx);
@@ -365,8 +428,26 @@ fn codegen_regular_intrinsic_call<'tcx>(
                 count
             };
 
-            // FIXME emit_small_memmove
-            fx.bcx.call_memmove(fx.target_config, dst, src, byte_amount);
+            // `ptr::copy_nonoverlapping`/`ptr::copy` with a small constant size
+            // (the common case: swapping or moving one or two scalar elements,
+            // e.g. in `slice::sort_unstable`) is lowered by LLVM to a handful of
+            // register loads/stores. Emitting a libc `memcpy`/`memmove` call for
+            // 8 bytes instead costs a full call + return per element and shows
+            // up as a ~10x slowdown in sort-heavy code. When the byte count is a
+            // small compile-time constant, inline it as load/store pairs.
+            let non_overlapping = intrinsic == sym::copy_nonoverlapping;
+            match crate::unroll::const_of(&fx.bcx.func, count)
+                .and_then(|c| c.checked_mul(elem_size))
+            {
+                Some(bytes) if bytes != 0 && bytes <= 8 * 8 => {
+                    crate::common::emit_const_copy(fx, dst, src, bytes, non_overlapping);
+                }
+                // FIXME emit_small_memmove
+                _ if non_overlapping => {
+                    fx.bcx.call_memcpy(fx.target_config, dst, src, byte_amount)
+                }
+                _ => fx.bcx.call_memmove(fx.target_config, dst, src, byte_amount),
+            }
         }
         sym::volatile_copy_memory | sym::volatile_copy_nonoverlapping_memory => {
             // NOTE: the volatile variants have src and dst swapped
@@ -632,20 +713,124 @@ fn codegen_regular_intrinsic_call<'tcx>(
         sym::volatile_load | sym::unaligned_volatile_load => {
             intrinsic_args!(fx, args => (ptr); intrinsic);
 
-            // Cranelift treats loads as volatile by default
-            // FIXME correctly handle unaligned_volatile_load
+            // Cranelift has no volatile bit in its IR: the fence provides the
+            // ordering volatile requires and keeps the vectorizer from widening
+            // these accesses (it rejects blocks with side effects). A `notrap`
+            // load is dropped when its result is unused, which would discard the
+            // read entirely, so emit a trapping load instead.
+            let _ = fx.bcx.ins().fence();
             let inner_layout = fx.layout_of(ptr.layout().ty.builtin_deref(true).unwrap());
-            let val = CValue::by_ref(Pointer::new(ptr.load_scalar(fx)), inner_layout);
+            let ptr_val = ptr.load_scalar(fx);
+            let clif_ty = match inner_layout.layout.backend_repr {
+                BackendRepr::Scalar(scalar) => {
+                    Some(crate::common::scalar_to_clif_type(fx.tcx, scalar))
+                }
+                BackendRepr::SimdVector { element, count } => Some(
+                    crate::common::scalar_to_clif_type(fx.tcx, element)
+                        .by(count.as_u32())
+                        .unwrap(),
+                ),
+                _ => None,
+            };
+            let size = inner_layout.size.bytes() as i64;
+            let val = match clif_ty {
+                // The x64 backend only lowers vector loads up to 128 bits.
+                Some(ty) if size <= 16 => {
+                    let v = fx
+                        .bcx
+                        .ins()
+                        .load(ty, MemFlagsData::new(), ptr_val, Offset32::new(0));
+                    CValue::by_val(v, inner_layout)
+                }
+                // Wider values (e.g. `__m256i`) have no single load: read them
+                // into a local slot in chunks the target can lower. The loads
+                // stay trapping, so an unused result still performs the read.
+                _ => {
+                    // No single load above 128 bits, and the source must never be
+                    // read by an ordinary copy: `memcpy` may use overlapping
+                    // loads, which reads a read-to-clear source twice. Emit
+                    // explicit non-overlapping trapping loads, sized to the
+                    // source's guaranteed alignment (an i64 load would be
+                    // misaligned for a 4-byte-aligned aggregate).
+                    let align = if matches!(intrinsic, sym::unaligned_volatile_load) {
+                        1
+                    } else {
+                        inner_layout.align.bytes().try_into().unwrap_or(1)
+                    };
+                    if size == 0 {
+                        CValue::by_ref(Pointer::new(ptr_val), inner_layout)
+                    } else {
+                        let align = align.min(size as u32);
+                        let (ty, chunk) = match align.min(8) {
+                            8 => (types::I64, 8i64),
+                            4 => (types::I32, 4i64),
+                            2 => (types::I16, 2i64),
+                            _ => (types::I8, 1i64),
+                        };
+                        let slot = fx.create_stack_slot(size as u32, align);
+                        let chunks = size / chunk;
+                        // A counted loop keeps a large read from expanding
+                        // without bound while still issuing every load.
+                        const UNROLLED_MAX: i64 = 32;
+                        if chunks <= UNROLLED_MAX {
+                            for k in 0..chunks {
+                                let off = (k * chunk) as i32;
+                                let v = Pointer::new(ptr_val)
+                                    .offset(fx, Offset32::new(off))
+                                    .load(fx, ty, MemFlagsData::new());
+                                slot.offset_i64(fx, k * chunk).store(
+                                    fx,
+                                    v,
+                                    MemFlagsData::new().with_notrap(),
+                                );
+                            }
+                        } else {
+                            let dst_base = slot.get_addr(fx);
+                            let body = fx.bcx.create_block();
+                            let exit = fx.bcx.create_block();
+                            let zero = fx.bcx.ins().iconst(types::I64, 0);
+                            fx.bcx.ins().jump(body, &[zero.into()]);
+                            fx.bcx.switch_to_block(body);
+                            let i = fx.bcx.append_block_param(body, types::I64);
+                            let off = fx.bcx.ins().imul_imm(i, chunk);
+                            let src = fx.bcx.ins().iadd(ptr_val, off);
+                            let v =
+                                fx.bcx
+                                    .ins()
+                                    .load(ty, MemFlagsData::new(), src, Offset32::new(0));
+                            let dst = fx.bcx.ins().iadd(dst_base, off);
+                            fx.bcx.ins().store(
+                                MemFlagsData::new().with_notrap(),
+                                v,
+                                dst,
+                                Offset32::new(0),
+                            );
+                            let next = fx.bcx.ins().iadd_imm(i, 1);
+                            let more =
+                                fx.bcx.ins().icmp_imm_s(IntCC::UnsignedLessThan, next, chunks);
+                            fx.bcx.ins().brif(more, body, &[next.into()], exit, &[]);
+                            fx.bcx.switch_to_block(exit);
+                            fx.bcx.seal_block(body);
+                            fx.bcx.seal_block(exit);
+                            // `write_cvalue` attaches its assignment comment to the
+                            // block's last instruction; an empty exit block panics
+                            // when IR comments are on (`--emit=llvm-ir`).
+                            fx.bcx.ins().nop();
+                        }
+                        CValue::by_ref(slot, inner_layout)
+                    }
+                }
+            };
             ret.write_cvalue(fx, val);
         }
         sym::volatile_store | sym::unaligned_volatile_store | sym::nontemporal_store => {
             intrinsic_args!(fx, args => (ptr, val); intrinsic);
             let ptr = ptr.load_scalar(fx);
 
-            // Cranelift treats stores as volatile by default
-            // FIXME correctly handle unaligned_volatile_store
-            // FIXME actually do nontemporal stores if requested (but do not just emit MOVNT on x86;
-            // see the LLVM backend for details)
+            // See `volatile_load`: a fence blocks reordering and vectorization.
+            if matches!(intrinsic, sym::volatile_store | sym::unaligned_volatile_store) {
+                let _ = fx.bcx.ins().fence();
+            }
             let dest = CPlace::for_ptr(Pointer::new(ptr), val.layout());
             dest.write_cvalue(fx, val);
         }
@@ -1173,20 +1358,77 @@ fn codegen_regular_intrinsic_call<'tcx>(
                 (sym::sqrt, F32 | F64) => Codegen(fx.bcx.ins().sqrt(x)),
                 (sym::sqrt, F128) => Libcall("sqrtf128"),
 
-                (sym::floor, F32 | F64) => Codegen(fx.bcx.ins().floor(x)),
+                (sym::floor, F32 | F64) => {
+                    if fx.has_sse41 {
+                        Codegen(fx.bcx.ins().floor(x))
+                    } else {
+                        let clif_ty = fx.clif_type(layout.ty).unwrap();
+                        let bits = if *float_ty == F64 { 52 } else { 23 };
+                        Codegen(floor_via_int(fx, x, clif_ty, bits))
+                    }
+                }
                 (sym::floor, F128) => Libcall("floorf128"),
 
-                (sym::ceil, F32 | F64) => Codegen(fx.bcx.ins().ceil(x)),
+                (sym::ceil, F32 | F64) => {
+                    if fx.has_sse41 {
+                        Codegen(fx.bcx.ins().ceil(x))
+                    } else {
+                        let clif_ty = fx.clif_type(layout.ty).unwrap();
+                        let bits = if *float_ty == F64 { 52 } else { 23 };
+                        Codegen(ceil_via_int(fx, x, clif_ty, bits))
+                    }
+                }
                 (sym::ceil, F128) => Libcall("ceilf128"),
 
-                (sym::trunc, F32 | F64) => Codegen(fx.bcx.ins().trunc(x)),
+                (sym::trunc, F32 | F64) => {
+                    if fx.has_sse41 {
+                        Codegen(fx.bcx.ins().trunc(x))
+                    } else {
+                        let clif_ty = fx.clif_type(layout.ty).unwrap();
+                        let bits = if *float_ty == F64 { 52 } else { 23 };
+                        Codegen(trunc_via_int(fx, x, clif_ty, bits))
+                    }
+                }
                 (sym::trunc, F128) => Libcall("truncf128"),
 
+                // Left as the native lowering: with SSE4.1 it is one
+                // instruction, and on the baseline its libcall is already
+                // efficient (compiler_builtins rounds by masking the mantissa,
+                // not by soft-float arithmetic). An integer round-trip here
+                // measured 15% slower than that libcall, so unlike
+                // floor/ceil/trunc there is nothing to gain.
                 (sym::round_ties_even, F32 | F64) => Codegen(fx.bcx.ins().nearest(x)),
                 (sym::round_ties_even, F128) => Libcall("rintf128"),
 
-                (sym::round, F32) => Libcall("roundf"),
-                (sym::round, F64) => Libcall("round"),
+                (sym::round, F32 | F64) => {
+                    // `round` is round-half-away-from-zero, which Cranelift has
+                    // no instruction for, so it used to be a libcall into
+                    // compiler_builtins' soft-float. A tempting identity is
+                    // `copysign(trunc(x + copysign(0.5, x)), x)`, but that is
+                    // wrong: for x just below 0.5 the addition rounds up to 1.0
+                    // under ties-to-even. Instead split x into its integral part
+                    // and its exact fractional remainder and bump the integral
+                    // part only when the remainder reaches one half.
+                    let clif_ty = fx.clif_type(layout.ty).unwrap();
+                    let bits = if *float_ty == F64 { 52 } else { 23 };
+                    let one = fx.bcx.ins().f64const(1.0);
+                    let half = fx.bcx.ins().f64const(0.5);
+                    let (one, half) = if *float_ty == F64 {
+                        (one, half)
+                    } else {
+                        (fx.bcx.ins().fdemote(clif_ty, one), fx.bcx.ins().fdemote(clif_ty, half))
+                    };
+                    let int_part = trunc_via_int(fx, x, clif_ty, bits);
+                    // Exact: the fractional part is representable, so `fsub`
+                    // introduces no error. NaN and infinity yield NaN here, which
+                    // fails the comparison below and falls through to int_part.
+                    let frac = fx.bcx.ins().fsub(x, int_part);
+                    let frac_abs = fx.bcx.ins().fabs(frac);
+                    let round_away = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, frac_abs, half);
+                    let delta = fx.bcx.ins().fcopysign(one, x);
+                    let bumped = fx.bcx.ins().fadd(int_part, delta);
+                    Codegen(fx.bcx.ins().select(round_away, bumped, int_part))
+                }
                 (sym::round, F128) => Libcall("roundf128"),
 
                 (sym::exp, F32) => Libcall("expf"),

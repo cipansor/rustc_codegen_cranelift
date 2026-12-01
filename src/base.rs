@@ -25,8 +25,8 @@ use crate::{codegen_f16_f128, enable_verifier};
 
 pub(crate) struct CodegenedFunction {
     symbol_name: String,
-    func_id: FuncId,
-    func: Function,
+    pub(crate) func_id: FuncId,
+    pub(crate) func: Function,
     clif_comments: CommentWriter,
     func_debug_cx: Option<FunctionDebugContext>,
     inline_asm: String,
@@ -93,6 +93,12 @@ pub(crate) fn codegen_fn<'tcx>(
 
     let exception_slot = bcx.declare_var(pointer_type);
 
+    // Read before `module` moves into the struct below. Cached here because
+    // `isa_flags()` allocates and the rounding intrinsics consult it per call
+    // site.
+    let has_sse41 =
+        module.isa().isa_flags().iter().any(|f| f.name == "has_sse41" && f.as_bool() == Some(true));
+
     let mut fx = FunctionCx {
         module,
         debug_context,
@@ -117,6 +123,7 @@ pub(crate) fn codegen_fn<'tcx>(
         clif_comments,
         inline_asm: String::new(),
         inline_asm_index: 0,
+        has_sse41,
     };
 
     tcx.prof.generic_activity("codegen clif ir").run(|| codegen_fn_body(&mut fx, start_block));
@@ -157,6 +164,7 @@ pub(crate) fn compile_fn(
     module: &mut dyn Module,
     debug_context: Option<&mut DebugContext>,
     global_asm: &mut String,
+    bodies: &crate::inliner::CguBodies,
     codegened_func: CodegenedFunction,
 ) {
     let _timer = prof.generic_activity_with_arg("compile function", &*codegened_func.symbol_name);
@@ -169,6 +177,28 @@ pub(crate) fn compile_fn(
     context.clear();
     context.func = codegened_func.func;
 
+    // Inline small callees that live in the same codegen unit before optimizing. Cranelift only
+    // provides the mechanics; the heuristic lives in `crate::inliner`.
+    if !bodies.is_empty()
+        && std::env::var_os("CLIF_NO_CODEGEN_INLINE").is_none()
+        && crate::tunables::optimize_for_runtime()
+    {
+        let inliner =
+            crate::inliner::CguInliner::new(bodies, codegened_func.func_id.as_u32(), &context.func);
+        if let Err(err) = crate::passtime::time(crate::passtime::INLINE, || context.inline(inliner))
+        {
+            dcx.fatal(format!("inlining failed for {}: {err:?}", codegened_func.symbol_name));
+        }
+    }
+
+    // Run Cranelift's codegen IR optimization pipeline. The pass manager owns the order
+    // and the shared analysis cache; each pass is independent of the others.
+    // `rec_loop` and `store_forward` must precede `unroll`, whose affine
+    // analysis rejects any loop that still contains a call or touches memory.
+    // Rotation runs after `unroll` so the unroller still sees the original
+    // top-tested shape; it then turns the remaining call-bound loops into
+    // bottom-tested ones (one branch per iteration instead of a test plus a
+    // back-jump).
     #[cfg(false)]
     let _clif_guard = {
         let isa = module.isa();
@@ -188,6 +218,31 @@ pub(crate) fn compile_fn(
             clif
         })
     };
+
+    let mut pipeline = crate::PassManager::new();
+    // `-C opt-level=0` skips the whole optimisation pipeline for the fastest
+    // possible build (runtime performance is sacrificed); higher opt-levels
+    // run every pass.
+    if crate::tunables::optimize_for_runtime() {
+        pipeline
+            .push(Box::new(crate::DeadLoopPass))
+            .push(Box::new(crate::MemcpyInlinePass))
+            .push(Box::new(crate::RecLoopPass))
+            .push(Box::new(crate::StoreForwardPass))
+            .push(Box::new(crate::BlockMemForwardPass))
+            .push(Box::new(crate::DivTestPass))
+            .push(Box::new(crate::IfConvertPass))
+            .push(Box::new(crate::UnrollPass))
+            .push(Box::new(crate::RotatePass))
+            .push(Box::new(crate::SincosPass))
+            // Last: the other passes want the loop shape rustc emitted, and this one
+            // only needs the memory round-trips gone.
+            .push(Box::new(crate::BoundsCheckPass));
+    }
+    let mut analyses = crate::Analyses::new();
+    let mut pctx =
+        crate::PassCtx { ctx: &mut *context, module: &mut *module, analyses: &mut analyses };
+    pipeline.run(&mut pctx);
 
     // Define function
     prof.generic_activity("define function").run(|| {
@@ -498,13 +553,43 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
                         }
                     }
                 } else {
-                    let mut switch = ::cranelift_frontend::Switch::new();
-                    for (value, block) in targets.iter() {
-                        let block = fx.get_block(block);
-                        switch.set_entry(value, block);
-                    }
                     let otherwise_block = fx.get_block(targets.otherwise());
-                    switch.emit(&mut fx.bcx, discr, otherwise_block);
+                    // A jump table costs an indirect branch the predictor cannot
+                    // follow, so a handful of cases is cheaper as a compare chain.
+                    // `icmp_imm_s` takes an i64 immediate, so a wider discriminant
+                    // (i128/f128 bit patterns) has to keep the jump table.
+                    const SMALL_SWITCH: usize = 8;
+                    let narrow = fx.bcx.func.dfg.value_type(discr).bits() <= 64;
+                    if narrow
+                        && targets.iter().count() <= SMALL_SWITCH
+                        && std::env::var_os("CLIF_NO_SMALL_SWITCH").is_none()
+                    {
+                        let cases: Vec<_> =
+                            targets.iter().map(|(v, b)| (v, fx.get_block(b))).collect();
+                        if let Some((last, init)) = cases.split_last() {
+                            for &(value, block) in init {
+                                let next = fx.bcx.create_block();
+                                let cond =
+                                    fx.bcx.ins().icmp_imm_s(IntCC::Equal, discr, value as i64);
+                                fx.bcx.ins().brif(cond, block, &[], next, &[]);
+                                fx.bcx.switch_to_block(next);
+                                fx.bcx.seal_block(next);
+                            }
+                            // The last compare goes straight to `otherwise`, so the
+                            // chain needs no separate fallthrough block.
+                            let cond = fx.bcx.ins().icmp_imm_s(IntCC::Equal, discr, last.0 as i64);
+                            fx.bcx.ins().brif(cond, last.1, &[], otherwise_block, &[]);
+                        } else {
+                            fx.bcx.ins().jump(otherwise_block, &[]);
+                        }
+                    } else {
+                        let mut switch = ::cranelift_frontend::Switch::new();
+                        for (value, block) in targets.iter() {
+                            let block = fx.get_block(block);
+                            switch.set_entry(value, block);
+                        }
+                        switch.emit(&mut fx.bcx, discr, otherwise_block);
+                    }
                 }
             }
             TerminatorKind::Call {
@@ -605,6 +690,31 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
             }
         };
     }
+}
+
+/// The byte to splat when repeating `operand` into an array is equivalent to a
+/// memset, i.e. when every byte of the element has the same value.
+///
+/// Returns `None` for non-constant operands and for constants whose bytes differ,
+/// so the caller keeps the generic per-element loop in those cases. Only a direct
+/// `Operand::Constant` is considered: that is the form `[0.0f32; 16]` takes, and
+/// the local-scanning fallback in [`crate::constant::mir_operand_get_const_val`]
+/// exists for stdarch intrinsics, not for codegen decisions.
+fn bytewise_repeat_value<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    operand: &Operand<'tcx>,
+) -> Option<u8> {
+    let Operand::Constant(const_) = operand else { return None };
+    let layout = fx.layout_of(fx.monomorphize(operand.ty(&fx.mir.local_decls, fx.tcx)));
+    if !matches!(layout.ty.kind(), ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Bool | ty::Char) {
+        return None;
+    }
+    let (const_val, _) = crate::constant::eval_mir_constant(fx, const_);
+    let bits = const_val.try_to_scalar_int()?.to_bits(layout.size);
+    let bytes = bits.to_le_bytes();
+    let bytes = &bytes[..layout.size.bytes() as usize];
+    let first = *bytes.first()?;
+    bytes.iter().all(|&b| b == first).then_some(first)
 }
 
 fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, cur_block: Block, stmt: &Statement<'tcx>) {
@@ -855,17 +965,37 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, cur_block: Block, stmt:
                     crate::discriminant::codegen_get_discriminant(fx, lval, value, dest_layout);
                 }
                 Rvalue::Repeat(ref operand, times) => {
-                    let operand = codegen_operand(fx, operand);
                     let times = fx
                         .monomorphize(times)
                         .try_to_target_usize(fx.tcx)
                         .expect("expected monomorphic const in codegen");
+                    let byte = crate::tunables::repeat_memset()
+                        .then(|| bytewise_repeat_value(fx, operand))
+                        .flatten();
+                    let operand = codegen_operand(fx, operand);
                     if operand.layout().size.bytes() == 0 {
                         // Do nothing for ZST's
+                    } else if let Some(byte) = byte {
+                        // The repeated element is a whole number of copies of the
+                        // same byte, so the whole array is a memset. This used to
+                        // be limited to `i8` operands, which left `[0.0f32; 16]`
+                        // and every other repeated scalar emitting a loop of one
+                        // store per element.
+                        let addr = lval.to_ptr(fx).get_addr(fx);
+                        fx.bcx.emit_small_memset(
+                            fx.target_config,
+                            addr,
+                            byte,
+                            (operand.layout().size.bytes() * times) as u64,
+                            operand.layout().align.bytes().max(1) as u8,
+                            MemFlagsData::new(),
+                        );
                     } else if fx.clif_type(operand.layout().ty) == Some(types::I8) {
+                        // A runtime `u8`/`i8` repeated into a byte array: the value
+                        // is only known at run time, so `emit_small_memset` (which
+                        // takes the fill byte as a `u8`) cannot be used here.
                         let times = fx.bcx.ins().iconst(fx.pointer_type, times as i64);
-                        // FIXME use emit_small_memset where possible
-                        let addr = lval.to_ptr().get_addr(fx);
+                        let addr = lval.to_ptr(fx).get_addr(fx);
                         let val = operand.load_scalar(fx);
                         fx.bcx.call_memset(fx.target_config, addr, val, times);
                     } else {
@@ -980,10 +1110,61 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, cur_block: Block, stmt:
                     count
                 };
 
-                fx.bcx.call_memcpy(fx.target_config, dst, src, bytes);
+                // `ptr::copy_nonoverlapping` with a small constant byte count is
+                // the element move/swap of in-place sorts and vector shuffles.
+                // LLVM lowers those to a couple of register moves; a libc
+                // `memcpy` call per element is ~10x slower. Inline the copy as
+                // load/store pairs when the size is a small constant.
+                let const_bytes = crate::unroll::const_of(&fx.bcx.func, count)
+                    .and_then(|c| c.checked_mul(elem_size));
+                match const_bytes {
+                    Some(bytes) if bytes != 0 && bytes <= 8 * 8 => {
+                        crate::common::emit_const_copy(fx, dst, src, bytes, true);
+                    }
+                    _ => fx.bcx.call_memcpy(fx.target_config, dst, src, bytes),
+                }
             }
         },
     }
+}
+
+/// Constant value of a call to `core::mem::size_of`/`align_of`, if `instance`
+/// is one.
+///
+/// Both are const fns, so MIR normally folds them into a `NullOp` constant. A
+/// cross-crate `#[inline]` body keeps the call instead, and the call is not
+/// free: `_mm256_loadu_si256` sizes its `copy_nonoverlapping` with
+/// `size_of::<__m256i>()`, and a non-constant size there forces a `memcpy`
+/// libcall per use instead of an inlined copy.
+pub(crate) fn const_mem_fn_value<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    instance: ty::Instance<'tcx>,
+) -> Option<CValue<'tcx>> {
+    let def_id = instance.def_id();
+    if !matches!(instance.def, ty::InstanceKind::Item(_))
+        || fx.tcx.crate_name(def_id.krate) != rustc_span::sym::core
+    {
+        return None;
+    }
+    if fx.tcx.def_kind(def_id) != rustc_hir::def::DefKind::Fn {
+        return None;
+    }
+    let want_size = match fx.tcx.item_name(def_id).as_str() {
+        "size_of" => true,
+        "align_of" => false,
+        _ => return None,
+    };
+    let parent = fx.tcx.parent(def_id);
+    if fx.tcx.def_kind(parent) != rustc_hir::def::DefKind::Mod
+        || fx.tcx.item_name(parent).as_str() != "mem"
+    {
+        return None;
+    }
+    let layout = fx.layout_of(instance.args.type_at(0));
+    let value = if want_size { layout.size.bytes() } else { layout.align.bytes() } as i64;
+    let usize_layout = fx.layout_of(fx.tcx.types.usize);
+    let val = fx.bcx.ins().iconst(crate::common::pointer_ty(fx.tcx), value);
+    Some(CValue::by_val(val, usize_layout))
 }
 
 fn codegen_array_len<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, place: CPlace<'tcx>) -> Value {
@@ -1044,7 +1225,7 @@ pub(crate) fn codegen_place<'tcx>(
                     ty::Array(elem_ty, _len) => {
                         assert!(!from_end, "array subslices are never `from_end`");
                         let elem_layout = fx.layout_of(*elem_ty);
-                        let ptr = cplace.to_ptr();
+                        let ptr = cplace.to_ptr(fx);
                         cplace = CPlace::for_ptr(
                             ptr.offset_i64(fx, elem_layout.size.bytes() as i64 * (from as i64)),
                             fx.layout_of(Ty::new_array(fx.tcx, *elem_ty, to - from)),

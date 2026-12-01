@@ -1,0 +1,50 @@
+diff -ruN a/cranelift-object/src/backend.rs b/cranelift-object/src/backend.rs
+--- a/cranelift-object/src/backend.rs	2026-12-01 01:37:39.779642436 +0000
++++ b/cranelift-object/src/backend.rs	2026-12-01 01:37:39.783642430 +0000
+@@ -495,6 +495,7 @@
+                 decl.linkage_name(data_id).into_owned(),
+             ));
+         }
++        let data_name = decl.linkage_name(data_id).into_owned();
+ 
+         let &mut (symbol, ref mut defined) = self.data_objects[data_id].as_mut().unwrap();
+         if *defined {
+@@ -542,11 +543,11 @@
+                 StandardSection::ReadOnlyDataWithRel
+             };
+             if self.per_data_object_section || used {
+-                // FIXME pass empty symbol name once add_subsection produces `.text` as section name
+-                // instead of `.text.` when passed an empty symbol name. (object#748) Until then
+-                // pass `subsection` to produce `.text.subsection` as section name to reduce
+-                // confusion.
+-                self.object.add_subsection(section_kind, b"subsection")
++                // Give each data object its own uniquely named section so that the linker's
++                // `--gc-sections` pass can discard data that is only referenced from dead code.
++                // Upstream names every one of them `.data.rel.ro.subsection` etc., which the
++                // linker merges into a single section that then has to be kept wholesale.
++                self.object.add_subsection(section_kind, data_name.as_bytes())
+             } else {
+                 self.object.section_id(section_kind)
+             }
+@@ -653,11 +654,17 @@
+ 
+         let align = alignment.max(self.isa.symbol_alignment());
+         let section = if self.per_function_section {
+-            // FIXME pass empty symbol name once add_subsection produces `.text` as section name
+-            // instead of `.text.` when passed an empty symbol name. (object#748) Until then pass
+-            // `subsection` to produce `.text.subsection` as section name to reduce confusion.
++            // Emit each function into its own uniquely named section so that the linker's
++            // `--gc-sections` pass can actually discard unreferenced functions.
++            //
++            // Upstream cranelift-object passes the literal name `b"subsection"` here, which
++            // makes every function land in identically named `.text.subsection` sections. The
++            // linker merges those and can then only keep or drop *all* of them at once, so
++            // dead functions survive into the final binary. Naming the section after the
++            // function's linkage symbol (as LLVM does with `.text.<symbol>`) restores
++            // per-function granularity for the garbage collector.
+             self.object
+-                .add_subsection(StandardSection::Text, b"subsection")
++                .add_subsection(StandardSection::Text, decl_name.as_bytes())
+         } else {
+             self.object.section_id(StandardSection::Text)
+         };

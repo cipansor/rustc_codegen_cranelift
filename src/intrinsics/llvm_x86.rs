@@ -329,7 +329,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                 let a_idx = fx.bcx.ins().uextend(fx.pointer_type, a_idx);
                 let a_lane = a.value_lane_dyn(fx, a_idx).load_scalar(fx);
                 let res = fx.bcx.ins().select(is_zero, zero, a_lane);
-                ret.place_lane(fx, i).to_ptr().store(fx, res, MemFlagsData::trusted());
+                ret.place_lane(fx, i).to_ptr(fx).store(fx, res, MemFlagsData::trusted());
             }
 
             if intrinsic == "llvm.x86.avx2.pshuf.b" {
@@ -341,7 +341,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                     let a_idx = fx.bcx.ins().uextend(fx.pointer_type, a_idx);
                     let a_lane = a.value_lane_dyn(fx, a_idx).load_scalar(fx);
                     let res = fx.bcx.ins().select(is_zero, zero, a_lane);
-                    ret.place_lane(fx, i).to_ptr().store(fx, res, MemFlagsData::trusted());
+                    ret.place_lane(fx, i).to_ptr(fx).store(fx, res, MemFlagsData::trusted());
                 }
             }
         }
@@ -353,7 +353,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                 let index = idx.value_typed_lane(fx, fx.tcx.types.u32, j).load_scalar(fx);
                 let index = fx.bcx.ins().uextend(fx.pointer_type, index);
                 let value = a.value_lane_dyn(fx, index).load_scalar(fx);
-                ret.place_typed_lane(fx, fx.tcx.types.u32, j).to_ptr().store(
+                ret.place_typed_lane(fx, fx.tcx.types.u32, j).to_ptr(fx).store(
                     fx,
                     value,
                     MemFlagsData::trusted(),
@@ -407,12 +407,12 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
             let control1 = fx.bcx.ins().ushr_imm_u(imm8, 4);
             let res_high = select4(fx, a_high, a_low, b_high, b_low, control1);
 
-            ret.place_typed_lane(fx, fx.tcx.types.u128, 0).to_ptr().store(
+            ret.place_typed_lane(fx, fx.tcx.types.u128, 0).to_ptr(fx).store(
                 fx,
                 res_low,
                 MemFlagsData::trusted(),
             );
-            ret.place_typed_lane(fx, fx.tcx.types.u128, 1).to_ptr().store(
+            ret.place_typed_lane(fx, fx.tcx.types.u128, 1).to_ptr(fx).store(
                 fx,
                 res_high,
                 MemFlagsData::trusted(),
@@ -638,6 +638,34 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                 let res_lane = CValue::by_val(res_lane, ret_lane_layout);
 
                 ret.place_lane(fx, out_lane_idx).write_cvalue(fx, res_lane);
+            }
+        }
+
+        "llvm.x86.sse2.pmulhu.w" | "llvm.x86.avx2.pmulhu.w" => {
+            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_mulhi_epu16&ig_expand=4783
+            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_mulhi_epu16&ig_expand=4784
+            intrinsic_args!(fx, args => (a, b); intrinsic);
+
+            assert_eq!(a.layout(), b.layout());
+            let layout = a.layout();
+            let (lane_count, lane_ty) = layout.ty.simd_size_and_type(fx.tcx);
+            let (ret_lane_count, ret_lane_ty) = ret.layout().ty.simd_size_and_type(fx.tcx);
+            assert_eq!(lane_ty, fx.tcx.types.u16);
+            assert_eq!(ret_lane_ty, fx.tcx.types.u16);
+            assert_eq!(lane_count, ret_lane_count);
+
+            let ret_lane_layout = fx.layout_of(fx.tcx.types.u16);
+            for out_lane_idx in 0..lane_count {
+                let a_lane = a.value_lane(fx, out_lane_idx).load_scalar(fx);
+                let a_lane = fx.bcx.ins().uextend(types::I32, a_lane);
+                let b_lane = b.value_lane(fx, out_lane_idx).load_scalar(fx);
+                let b_lane = fx.bcx.ins().uextend(types::I32, b_lane);
+
+                let mul = fx.bcx.ins().imul(a_lane, b_lane);
+                let hi = fx.bcx.ins().ushr_imm_u(mul, 16);
+                let res_lane = fx.bcx.ins().ireduce(types::I16, hi);
+                ret.place_lane(fx, out_lane_idx)
+                    .write_cvalue(fx, CValue::by_val(res_lane, ret_lane_layout));
             }
         }
 

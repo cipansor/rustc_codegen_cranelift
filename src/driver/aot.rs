@@ -62,6 +62,10 @@ fn make_module(tcx: TyCtxt<'_>, cgu_name: &str) -> AotModule {
     builder.per_function_section(
         tcx.sess.opts.unstable_opts.function_sections.unwrap_or(default_function_sections),
     );
+    // Split each data object into its own section too, so that `--gc-sections` can drop data
+    // reachable only from unreferenced functions. LLVM does the equivalent with
+    // `.data.<symbol>` / `.rodata.<symbol>` sections.
+    builder.per_data_object_section(true);
 
     let module = UnwindModule::new(
         ObjectModule::new(builder),
@@ -218,11 +222,40 @@ fn compile_cgu(
     kind: ModuleKind,
 ) -> Result<CompiledModule, String> {
     prof.generic_activity_with_arg("compile functions", &*cgu_name).run(|| {
-        cranelift_codegen::timing::set_thread_profiler(Box::new(super::MeasuremeProfiler(
-            prof.clone(),
-        )));
+        if crate::clifprof::enabled() {
+            cranelift_codegen::timing::set_thread_profiler(Box::new(crate::clifprof::PassProfiler));
+        } else {
+            cranelift_codegen::timing::set_thread_profiler(Box::new(super::MeasuremeProfiler(
+                prof.clone(),
+            )));
+        }
 
         let mut cached_context = Context::new();
+
+        // Collect the bodies of small functions in this codegen unit so they can be inlined into
+        // their callers. Only small, final (non-interposable) callees are collected, to keep memory
+        // use bounded and to avoid changing the semantics of separately compiled symbols. The
+        // bound is the larger of the two caps so a leaf-only body is still collected. Each body's
+        // leaf-ness is computed here, once, instead of on every call site that names it.
+        let bodies = crate::passtime::time(crate::passtime::COLLECT, || {
+            let collect_max =
+                crate::inliner::max_leaf_insts().max(crate::inliner::max_callee_insts());
+            crate::inliner::CguBodies::collect(
+                aot_module
+                    .codegened_functions
+                    .iter()
+                    .filter(|f| {
+                        aot_module
+                            .module
+                            .declarations()
+                            .get_function_decl(f.func_id)
+                            .linkage
+                            .is_final()
+                    })
+                    .map(|f| (f.func_id.as_u32(), &f.func)),
+                collect_max,
+            )
+        });
         for codegened_func in aot_module.codegened_functions {
             crate::base::compile_fn(
                 &prof,
@@ -233,9 +266,12 @@ fn compile_cgu(
                 &mut aot_module.module,
                 aot_module.debug_context.as_mut(),
                 &mut aot_module.global_asm,
+                &bodies,
                 codegened_func,
             );
         }
+        crate::passtime::report(&cgu_name);
+        crate::clifprof::report();
     });
 
     let global_asm_object_file =
@@ -379,7 +415,7 @@ impl WriteBackendMethods for AotDriver {
             prof,
             dcx.handle(),
             &cgcx.output_filenames,
-            config.emit_ir,
+            config.emit_ir || crate::pretty_clif::dump_ir_enabled(),
             module.module_llvm,
             module.name,
             module.kind,

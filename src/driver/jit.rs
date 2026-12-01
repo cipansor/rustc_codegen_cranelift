@@ -169,6 +169,7 @@ fn codegen_and_compile_fn<'tcx>(
             module,
             debug_context.as_deref_mut(),
             &mut global_asm,
+            &Default::default(),
             codegened_func,
         );
         if !global_asm.is_empty() {

@@ -1,0 +1,4295 @@
+diff -ruN a/cranelift-codegen/src/context.rs b/cranelift-codegen/src/context.rs
+--- a/cranelift-codegen/src/context.rs	2026-12-01 01:37:39.728642508 +0000
++++ b/cranelift-codegen/src/context.rs	2026-12-01 01:37:39.758642466 +0000
+@@ -193,6 +193,30 @@
+ 
+         if opt_level != OptLevel::None {
+             self.egraph_pass(isa, ctrl_plane)?;
++            if crate::licm::enabled() {
++                // The egraph has already folded and simplified the loop body;
++                // hoisting after it means the invariants we move are the final
++                // ones, not forms that later get rewritten in place.
++                self.compute_cfg();
++                self.compute_domtree();
++                self.compute_loop_analysis();
++                crate::licm::do_licm(&mut self.func);
++                self.compute_cfg();
++                self.compute_domtree();
++            }
++            if crate::vectorize::enabled()
++                && isa.name() == "x64"
++                && crate::vectorize::do_vectorize(&mut self.func)
++            {
++                if crate::vectorize::verify_enabled() {
++                    crate::verifier::verify_function(&self.func, isa)
++                        .expect("vectorized function fails verification");
++                }
++                // The pass adds blocks and edges; the dominator tree used by
++                // block ordering must see them.
++                self.compute_cfg();
++                self.compute_domtree();
++            }
+         }
+ 
+         Ok(())
+diff -ruN a/cranelift-codegen/src/inline.rs b/cranelift-codegen/src/inline.rs
+--- a/cranelift-codegen/src/inline.rs	2026-12-01 01:37:39.729642507 +0000
++++ b/cranelift-codegen/src/inline.rs	2026-12-01 01:37:39.776642440 +0000
+@@ -7,7 +7,7 @@
+ //! have been marked the equivalent of `#[inline(never)]`, etc... Only the
+ //! Cranelift user can understand these aspects of the full compilation
+ //! pipeline, and these things can be very different between (say) Wasmtime and
+-//! `cg_clif`. Therefore, this module does not attempt to define heuristics for
++//! `cranelift`. Therefore, this module does not attempt to define heuristics for
+ //! when inlining a particular call is likely beneficial. This module only
+ //! provides hooks for the Cranelift user to define whether a given call should
+ //! be inlined or not, and the mechanics to inline a callee into a particular
+@@ -1364,7 +1364,7 @@
+     let mut entity_map = EntityMap::default();
+ 
+     entity_map.block_offset = Some(create_blocks(allocs, func, callee));
+-    entity_map.global_value_offset = Some(create_global_values(func, callee)?);
++    entity_map.global_value_offset = Some(create_global_values(allocs, func, callee)?);
+     entity_map.sig_ref_offset = Some(create_sig_refs(func, callee));
+     create_user_external_name_refs(allocs, func, callee);
+     entity_map.func_ref_offset = Some(create_func_refs(allocs, func, callee, &entity_map));
+@@ -1417,7 +1417,11 @@
+ }
+ 
+ /// Copy and translate global values from the callee into the caller.
+-fn create_global_values(func: &mut ir::Function, callee: &ir::Function) -> CodegenResult<u32> {
++fn create_global_values(
++    allocs: &mut InliningAllocs,
++    func: &mut ir::Function,
++    callee: &ir::Function,
++) -> CodegenResult<u32> {
+     let gv_offset = func.global_values.len();
+     let gv_offset = u32::try_from(gv_offset).unwrap();
+ 
+@@ -1443,7 +1447,7 @@
+             }
+             _ => None,
+         };
+-        func.global_values.push(match gv {
++        let gv = match gv {
+             // These kinds of global values reference other global values, so we
+             // need to fixup that reference.
+             ir::GlobalValueData::Load {
+@@ -1468,16 +1472,66 @@
+             },
+ 
+             // These kinds of global values do not reference other global
+-            // values, so we can just clone them.
+-            ir::GlobalValueData::VMContext
+-            | ir::GlobalValueData::Symbol { .. }
+-            | ir::GlobalValueData::DynScaleTargetConst { .. } => gv.clone(),
+-        });
++            // values, so we can just clone them — except a `Symbol`, whose
++            // external name is indexed into the callee's
++            // `user_named_funcs`/`ext_funcs` tables and must be translated
++            // into the caller's namespace.
++            ir::GlobalValueData::Symbol {
++                name,
++                offset,
++                colocated,
++                tls,
++            } => ir::GlobalValueData::Symbol {
++                name: translate_symbol_name(
++                    allocs,
++                    func,
++                    callee,
++                    name,
++                ),
++                offset: *offset,
++                colocated: *colocated,
++                tls: tls.clone(),
++            },
++            ir::GlobalValueData::VMContext | ir::GlobalValueData::DynScaleTargetConst { .. } => {
++                gv.clone()
++            }
++        };
++        func.global_values.push(gv);
+     }
+ 
+     Ok(gv_offset)
+ }
+ 
++/// Translate a `GlobalValueData::Symbol` name from the callee's entity
++/// namespaces into the caller's. [`create_user_external_name_refs`] only maps
++/// the names reachable through `dfg.ext_funcs`, so a symbol's user name is
++/// translated here instead; it must run before that function, which would
++/// otherwise duplicate the caller-side entries.
++fn translate_symbol_name(
++    allocs: &mut InliningAllocs,
++    func: &mut ir::Function,
++    callee: &ir::Function,
++    name: &ir::ExternalName,
++) -> ir::ExternalName {
++    match name {
++        ir::ExternalName::User(callee_ref) => {
++            let caller_ref = match allocs.user_external_name_refs[*callee_ref].expand() {
++                Some(caller_ref) => caller_ref,
++                None => {
++                    let callee_name = callee.params.user_named_funcs()[*callee_ref].clone();
++                    let caller_ref = func.declare_imported_user_function(callee_name);
++                    allocs.user_external_name_refs[*callee_ref] = Some(caller_ref).into();
++                    caller_ref
++                }
++            };
++            ir::ExternalName::User(caller_ref)
++        }
++        ir::ExternalName::TestCase(_)
++        | ir::ExternalName::LibCall(_)
++        | ir::ExternalName::KnownSymbol(_) => name.clone(),
++    }
++}
++
+ /// Copy `ir::SigRef`s from the callee into the caller.
+ fn create_sig_refs(func: &mut ir::Function, callee: &ir::Function) -> u32 {
+     let offset = func.dfg.signatures.len();
+diff -ruN a/cranelift-codegen/src/ir/memflags.rs b/cranelift-codegen/src/ir/memflags.rs
+--- a/cranelift-codegen/src/ir/memflags.rs	2026-12-01 01:37:39.731642504 +0000
++++ b/cranelift-codegen/src/ir/memflags.rs	2026-12-01 01:37:39.775642441 +0000
+@@ -174,6 +174,21 @@
+         }
+     }
+ 
++    /// Return the raw backend-facing bits of these flags.
++    pub const fn bits(self) -> u16 {
++        self.flags.bits()
++    }
++
++    /// Reconstruct flags from raw backend-facing bits.
++    ///
++    /// Alias-region metadata is not part of the raw bits and is dropped.
++    pub const fn from_bits(bits: u16) -> Self {
++        Self {
++            flags: MachMemFlags::from_bits(bits),
++            region: no_alias_region(),
++        }
++    }
++
+     /// Create a set of flags representing an access from a "trusted" address, meaning it's
+     /// known to be aligned and non-trapping.
+     pub const fn trusted() -> Self {
+diff -ruN a/cranelift-codegen/src/ir/types.rs b/cranelift-codegen/src/ir/types.rs
+--- a/cranelift-codegen/src/ir/types.rs	2026-12-01 01:37:39.732642503 +0000
++++ b/cranelift-codegen/src/ir/types.rs	2026-12-01 01:37:39.775642441 +0000
+@@ -34,6 +34,16 @@
+ include!(concat!(env!("OUT_DIR"), "/types.rs"));
+ 
+ impl Type {
++    /// Reconstruct a type from its raw 16-bit encoding.
++    pub const fn from_bits(bits: u32) -> Self {
++        Self(bits as u16)
++    }
++
++    /// Return the raw 16-bit type encoding.
++    pub const fn as_u32(self) -> u32 {
++        self.0 as u32
++    }
++
+     /// Get the lane type of this SIMD vector type.
+     ///
+     /// A lane type is the same as a SIMD vector type with one lane, so it returns itself.
+diff -ruN a/cranelift-codegen/src/isa/unwind/systemv.rs b/cranelift-codegen/src/isa/unwind/systemv.rs
+--- a/cranelift-codegen/src/isa/unwind/systemv.rs	2026-12-01 01:37:39.745642484 +0000
++++ b/cranelift-codegen/src/isa/unwind/systemv.rs	2026-12-01 01:37:39.770642448 +0000
+@@ -171,6 +171,14 @@
+ ) -> CodegenResult<UnwindInfo> {
+     let mut instructions = vec![];
+ 
++    // The frame-pointer-relative CFA is only meaningful once the prologue has
++    // saved the caller's frame pointer. A function compiled without one never
++    // pushes it, so RBP still holds the *caller's* value and the CFA has to stay
++    // SP-relative: `StackAlloc` then tracks every RSP adjustment instead.
++    let has_frame_regs =
++        insts.iter().any(|(_, inst)| matches!(inst, UnwindInst::PushFrameRegs { .. }));
++    let fp = if has_frame_regs { mr.fp() } else { None };
++
+     let mut cfa_offset = 0;
+     let mut clobber_offset_to_cfa = 0;
+     for &(instruction_offset, ref inst) in insts {
+@@ -213,9 +221,9 @@
+                 // Define CFA in terms of FP. Note that we assume it was already
+                 // defined correctly in terms of the current SP, and FP has just
+                 // been set to the current SP, so we do not need to change the
+-                // offset, only the register.  (This is done only if the target
+-                // defines a frame pointer register.)
+-                if let Some(fp) = mr.fp() {
++                // offset, only the register.  (This is done only if the function
++                // actually saved its frame pointer.)
++                if let Some(fp) = fp {
+                     instructions.push((instruction_offset, CallFrameInstruction::CfaRegister(fp)));
+                 }
+                 // Record initial CFA offset.  This will be used with later
+@@ -228,7 +236,7 @@
+             &UnwindInst::StackAlloc { size } => {
+                 // If we do not use a frame pointer, we need to update the
+                 // CFA offset whenever the stack pointer changes.
+-                if mr.fp().is_none() {
++                if fp.is_none() {
+                     cfa_offset += size;
+                     instructions.push((
+                         instruction_offset,
+diff -ruN a/cranelift-codegen/src/isa/x64/abi.rs b/cranelift-codegen/src/isa/x64/abi.rs
+--- a/cranelift-codegen/src/isa/x64/abi.rs	2026-12-01 01:37:39.746642483 +0000
++++ b/cranelift-codegen/src/isa/x64/abi.rs	2026-12-01 01:37:39.766642454 +0000
+@@ -541,10 +541,13 @@
+         _isa_flags: &x64_settings::Flags,
+         frame_layout: &FrameLayout,
+     ) -> SmallInstVec<Self::I> {
++        let mut insts = SmallVec::new();
++        if !frame_layout.has_frame_pointer() {
++            return insts;
++        }
+         let r_rsp = Gpr::RSP;
+         let r_rbp = Gpr::RBP;
+         let w_rbp = Writable::from_reg(r_rbp);
+-        let mut insts = SmallVec::new();
+         // `push %rbp`
+         // RSP before the call will be 0 % 16.  So here, it is 8 % 16.
+         insts.push(Inst::External {
+@@ -572,12 +575,16 @@
+         _call_conv: isa::CallConv,
+         _flags: &settings::Flags,
+         _isa_flags: &x64_settings::Flags,
+-        _frame_layout: &FrameLayout,
++        frame_layout: &FrameLayout,
+     ) -> SmallInstVec<Self::I> {
+         let rbp = Gpr::RBP;
+         let rsp = Gpr::RSP;
+ 
+         let mut insts = SmallVec::new();
++        if !frame_layout.has_frame_pointer() {
++            // `gen_clobber_restore` already gave the whole frame back.
++            return insts;
++        }
+         // `mov %rbp, %rsp`
+         insts.push(Inst::External {
+             inst: asm::inst::movq_mr::new(Writable::from_reg(rsp), rbp).into(),
+@@ -721,6 +728,16 @@
+             let stack_size = i32::try_from(stack_size)
+                 .expect("`stack_size` is too large to fit in a 32-bit immediate");
+             insts.push(Inst::subq_mi(rsp, stack_size));
++            if flags.unwind_info() && !frame_layout.has_frame_pointer() {
++                // Without a frame pointer the CFA is SP-relative, so the
++                // unwinder has to be told about the allocation. The epilogue
++                // emits no rule for the matching deallocation, exactly like the
++                // frame-pointer path: the FDE describes the body of the
++                // function, not its teardown.
++                insts.push(Inst::Unwind {
++                    inst: UnwindInst::StackAlloc { size: stack_size as u32 },
++                });
++            }
+         }
+ 
+         // Store each clobbered register in order at offsets from RSP,
+@@ -951,8 +968,21 @@
+         // Compute clobber size.
+         let clobber_size = compute_clobber_size(&regs);
+ 
+-        // Compute setup area size.
+-        let setup_area_size = 16; // RBP, return address
++        // Compute setup area size. With a frame pointer the setup area holds the
++        // saved RBP and the return address; without one only the return address
++        // is on the stack. A frame only needs a frame pointer when something
++        // actually addresses through RBP: incoming stack arguments (and the
++        // tail-call argument copy) are reached relative to it.
++        let needs_frame_pointer =
++            flags.preserve_frame_pointers() || incoming_args_size > 0 || tail_args_size > 0;
++        let setup_area_size = if needs_frame_pointer { 16 } else { 8 };
++        // Without a frame pointer only the return address is on the stack, which
++        // leaves %rsp 8 mod 16 at a call; reserve 8 bytes of padding so the
++        // outgoing argument area stays 16-byte aligned. The padding belongs in
++        // the layout rather than in the prologue's adjustment so that
++        // `frame_size` and the slot offsets describe the real frame.
++        let fixed_frame_storage_size =
++            fixed_frame_storage_size + if setup_area_size == 8 { 8 } else { 0 };
+ 
+         // Return FrameLayout structure.
+         FrameLayout {
+diff -ruN a/cranelift-codegen/src/isa/x64/inst/emit.rs b/cranelift-codegen/src/isa/x64/inst/emit.rs
+--- a/cranelift-codegen/src/isa/x64/inst/emit.rs	2026-12-01 01:37:39.746642483 +0000
++++ b/cranelift-codegen/src/isa/x64/inst/emit.rs	2026-12-01 01:37:39.767642453 +0000
+@@ -21,6 +21,12 @@
+     // Handle an unsigned int, which is the "easy" case: a signed conversion
+     // will do the right thing.
+     let dst = WritableXmm::from_writable_reg(dst).unwrap();
++    // `cvtsi2s{s,d}` is a two-operand SSE instruction: it merges the upper bits
++    // of its destination operand into the result. Without clearing `dst`
++    // first, the instruction carries a false dependency on whatever wrote
++    // `dst` earlier in the block. In a loop this serializes every iteration
++    // behind the previous one. Zeroing the register first breaks that chain.
++    asm::inst::xorps_a::new(dst, dst.to_reg()).emit(sink, info, state);
+     if to_f64 {
+         asm::inst::cvtsi2sdq_a::new(dst, src).emit(sink, info, state);
+     } else {
+diff -ruN a/cranelift-codegen/src/isa/x64/inst/unwind/systemv.rs b/cranelift-codegen/src/isa/x64/inst/unwind/systemv.rs
+--- a/cranelift-codegen/src/isa/x64/inst/unwind/systemv.rs	2026-12-01 01:37:39.747642481 +0000
++++ b/cranelift-codegen/src/isa/x64/inst/unwind/systemv.rs	2026-12-01 01:37:39.767642453 +0000
+@@ -99,15 +99,17 @@
+         AbiParam, Function, InstBuilder, Signature, StackSlotData, StackSlotKind, types,
+     };
+     use crate::isa::{CallConv, lookup};
+-    use crate::settings::{Flags, builder};
++    use crate::settings::{Configurable, Flags, builder};
+     use gimli::write::Address;
+     use target_lexicon::triple;
+ 
+     #[test]
+     fn test_simple_func() {
++        let mut b = builder();
++        b.set("preserve_frame_pointers", "true").unwrap();
+         let isa = lookup(triple!("x86_64"))
+             .expect("expect x86 ISA")
+-            .finish(Flags::new(builder()))
++            .finish(Flags::new(b))
+             .expect("expect backend creation to succeed");
+ 
+         let mut context = Context::for_function(create_function(
+@@ -135,6 +137,183 @@
+         );
+     }
+ 
++    /// The per-register rules of a frameless frame, derived from the prologue
++    /// generator and from the emitter that records them: `gen_clobber_save`
++    /// decides which register goes in which clobber slot, `add_unwind` decides
++    /// where the rule takes effect. Both are exercised here, so a store to the
++    /// wrong slot and a rule placed at an invented offset both fail.
++    #[test]
++    fn test_frameless_save_reg_offsets() {
++        use crate::isa::unwind::UnwindInst;
++        use crate::isa::unwind::systemv::{
++            RegisterMapper, RegisterMappingError, create_unwind_info_from_insts,
++        };
++        use crate::isa;
++        use crate::isa::x64::abi::X64ABIMachineSpec;
++        use crate::isa::x64::inst::{EmitInfo, EmitState, Inst, regs};
++        use crate::isa::x64::settings as x64_settings;
++        use crate::machinst::buffer::MachBuffer;
++        use crate::machinst::{
++            ABIMachineSpec, FrameLayout, FunctionCalls, MachInstEmit, VCodeConstants, Writable,
++        };
++        use crate::settings::builder;
++        use cranelift_assembler_x64 as asm;
++        use cranelift_control::ControlPlane;
++
++        struct Mapper;
++        impl RegisterMapper<crate::machinst::Reg> for Mapper {
++            fn map(&self, reg: crate::machinst::Reg) -> Result<u16, RegisterMappingError> {
++                let real = reg.to_real_reg().expect("expected a real register");
++                Ok(real.hw_enc() as u16)
++            }
++            // x86-64 has a frame register, so a frame that never pushes it must
++            // not be described in terms of it.
++            fn fp(&self) -> Option<u16> {
++                Some(regs::rbp().to_real_reg().expect("real register").hw_enc() as u16)
++            }
++        }
++
++        // Shape of a real frameless function: `sub $0x68` = 72 bytes of fixed
++        // frame and stack slots plus a 32 byte clobber area, with rbx/r12/r13
++        // saved at 0x48/0x50/0x58(%rsp).
++        let layout = FrameLayout {
++            incoming_args_size: 0,
++            tail_args_size: 0,
++            setup_area_size: 8,
++            clobber_size: 32,
++            fixed_frame_storage_size: 72,
++            stackslots_size: 64,
++            outgoing_args_size: 0,
++            clobbered_callee_saves: vec![
++                Writable::from_reg(regs::rbx().to_real_reg().expect("real register")),
++                Writable::from_reg(regs::r12().to_real_reg().expect("real register")),
++                Writable::from_reg(regs::r13().to_real_reg().expect("real register")),
++            ],
++            function_calls: FunctionCalls::Regular,
++            ..Default::default()
++        };
++        let flags = Flags::new(builder());
++        let isa_flags = x64_settings::Flags::new(&flags, &x64_settings::builder());
++        let info = EmitInfo::new(flags.clone(), isa_flags);
++        let mut buffer = MachBuffer::<Inst>::new();
++        let mut state = EmitState::default();
++        let mut stores = vec![];
++        for inst in X64ABIMachineSpec::gen_clobber_save(isa::CallConv::SystemV, &flags, &layout) {
++            // The store is what the annotation describes, so a store to the
++            // wrong slot has to fail here and not only in the FDE.
++            let mut store = None;
++            if let Inst::External { inst: asm_inst } = &inst
++                && let asm::Inst::movq_mr(m) = asm_inst
++            {
++                let asm::GprMem::Mem(asm::Amode::ImmReg { base, simm32, .. }) = &m.rm64 else {
++                    panic!("expected a store to a memory address");
++                };
++                assert_eq!(simm32.offset, None, "store offset is not a constant");
++                assert_eq!(
++                    base.to_reg(),
++                    regs::rsp(),
++                    "clobber stores must be rsp-relative"
++                );
++                store = Some((m.r64.enc(), simm32.simm32.value()));
++            }
++            // Every instruction goes through the emitter, `Unwind` pseudo-ops
++            // included: that is where the rules are recorded in production, and
++            // it stamps them with the offset the instruction stream reaches.
++            inst.emit(&mut buffer, &info, &mut state);
++            if let Some((reg, disp)) = store {
++                stores.push((reg, disp, buffer.cur_offset()));
++            }
++        }
++        let finalized = buffer.finish(&VCodeConstants::default(), &mut ControlPlane::default());
++        let unwinds = &finalized.unwind_info[..];
++
++        let saves: alloc::vec::Vec<(u32, u32, crate::machinst::RealReg)> = unwinds
++            .iter()
++            .filter_map(|(offset, unwind)| match unwind {
++                UnwindInst::SaveReg { clobber_offset, reg } => {
++                    Some((*offset, *clobber_offset, *reg))
++                }
++                _ => None,
++            })
++            .collect();
++        assert_eq!(stores.len(), 3, "expected one store per clobbered register");
++        assert_eq!(saves.len(), 3, "expected one SaveReg per clobbered register");
++
++        // Every clobber is 8 bytes here, so the slots run 0, 8, 16 in the order
++        // the layout lists the registers. Each register must be stored to the
++        // slot its annotation names, and the rule must be recorded at the offset
++        // the store ends at, not at an offset picked by the test.
++        let base = layout.fixed_frame_storage_size + layout.outgoing_args_size;
++        for (i, (offset, clobber_offset, reg)) in saves.iter().enumerate() {
++            let expected = layout.clobbered_callee_saves[i].to_reg();
++            assert_eq!(*reg, expected, "annotation out of order");
++            assert_eq!(*clobber_offset, 8 * i as u32, "slot out of order");
++            assert_eq!(
++                stores[i],
++                (expected.hw_enc(), (base + *clobber_offset) as i32, *offset),
++                "store and annotation disagree for slot {i}"
++            );
++        }
++        // A rule takes effect where its store ends, not at the slot offset the
++        // store writes to: with disp8 each store is 5 bytes, so the rules land
++        // ten bytes apart even though the slots are only eight apart.
++        for (i, (offset, _, _)) in saves.iter().enumerate() {
++            assert_eq!(*offset, stores[i].2, "rule {i} not placed after its store");
++        }
++        assert_eq!(
++            saves[2].0 - saves[0].0,
++            10,
++            "rule offsets should span two 5-byte stores"
++        );
++
++        let info = create_unwind_info_from_insts(unwinds, 20, &Mapper).expect("unwind info");
++        assert_eq!(
++            format!("{:?}", info.to_fde(Address::Constant(0))),
++            "FrameDescriptionEntry { address: Constant(0), length: 20, lsda: None, instructions: [(4, CfaOffset(112)), (9, Offset(Register(3), -40)), (14, Offset(Register(12), -32)), (19, Offset(Register(13), -24))] }"
++        );
++    }
++
++    /// A function compiled without a frame pointer must describe its CFA in
++    /// terms of RSP: RBP still holds the *caller's* frame pointer, so an
++    /// FP-relative rule would point the unwinder at the caller's frame and lose
++    /// every frame above it.
++    #[test]
++    fn test_frameless_func_uses_sp_relative_cfa() {
++        let mut b = builder();
++        b.set("preserve_frame_pointers", "false").unwrap();
++        let isa = lookup(triple!("x86_64"))
++            .expect("expect x86 ISA")
++            .finish(Flags::new(b))
++            .expect("expect backend creation to succeed");
++
++        let mut context = Context::for_function(create_function(
++            CallConv::SystemV,
++            Some(StackSlotData::new(StackSlotKind::ExplicitSlot, 64, 0)),
++        ));
++
++        let code = context
++            .compile(&*isa, &mut Default::default())
++            .expect("expected compilation");
++
++        let fde = match code
++            .create_unwind_info(isa.as_ref())
++            .expect("can create unwind info")
++        {
++            Some(crate::isa::unwind::UnwindInfo::SystemV(info)) => {
++                info.to_fde(Address::Constant(1234))
++            }
++            _ => panic!("expected unwind information"),
++        };
++        let fde = format!("{fde:?}");
++
++        assert!(!fde.contains("CfaRegister"), "CFA must stay SP-relative: {fde}");
++        // CFA is RSP+8 at entry, then RSP+80 once the frame is allocated: 64
++        // bytes of stack slot plus the 8 bytes of padding that keep the
++        // outgoing argument area 16 byte aligned. The return address is always
++        // at CFA-8, i.e. RSP+72.
++        assert!(fde.contains("CfaOffset(80)"), "stack allocation not recorded: {fde}");
++    }
++
+     fn create_function(call_conv: CallConv, stack_slot: Option<StackSlotData>) -> Function {
+         let mut func = Function::with_name_signature(Default::default(), Signature::new(call_conv));
+ 
+@@ -152,9 +331,11 @@
+ 
+     #[test]
+     fn test_multi_return_func() {
++        let mut b = builder();
++        b.set("preserve_frame_pointers", "true").unwrap();
+         let isa = lookup(triple!("x86_64"))
+             .expect("expect x86 ISA")
+-            .finish(Flags::new(builder()))
++            .finish(Flags::new(b))
+             .expect("expect backend creation to succeed");
+ 
+         let mut context = Context::for_function(create_multi_return_function(CallConv::SystemV));
+diff -ruN a/cranelift-codegen/src/isa/x64/inst.isle b/cranelift-codegen/src/isa/x64/inst.isle
+--- a/cranelift-codegen/src/isa/x64/inst.isle	2026-12-01 01:37:39.747642481 +0000
++++ b/cranelift-codegen/src/isa/x64/inst.isle	2026-12-01 01:37:39.766642454 +0000
+@@ -411,6 +411,15 @@
+ (rule (reg_mem_to_reg_mem_imm (RegMem.Mem addr))
+       (RegMemImm.Mem addr))
+ 
++;; A 64-bit constant that does not fit in an `i32` immediate. `const64_poolable`
++;; is a pure predicate (fails for constants that fit, so the ordinary `lea
++;; disp32` / `imm32` paths keep priority); `const64_pool_amode` puts the value
++;; in the function's constant pool and yields a rip-relative address for it.
++(decl pure partial const64_poolable (u64) u64)
++(extern constructor const64_poolable const64_poolable)
++(decl const64_pool_amode (u64) SyntheticAmode)
++(extern constructor const64_pool_amode const64_pool_amode)
++
+ ;; Put the given clif value into a `RegMem` operand.
+ ;;
+ ;; Asserts that the value fits into a single register, and doesn't require
+diff -ruN a/cranelift-codegen/src/isa/x64/lower/isle.rs b/cranelift-codegen/src/isa/x64/lower/isle.rs
+--- a/cranelift-codegen/src/isa/x64/lower/isle.rs	2026-12-01 01:37:39.748642480 +0000
++++ b/cranelift-codegen/src/isa/x64/lower/isle.rs	2026-12-01 01:37:39.767642453 +0000
+@@ -1035,6 +1035,24 @@
+         SyntheticAmode::ConstantOffset(mask_table)
+     }
+ 
++    fn const64_poolable(&mut self, c: u64) -> Option<u64> {
++        // Constants that fit in an i32 immediate are cheaper as `lea disp32` /
++        // `imm32`, so leave those to the ordinary rules.
++        let signed = c as i64;
++        if (i32::MIN as i64..=i32::MAX as i64).contains(&signed) {
++            None
++        } else {
++            Some(c)
++        }
++    }
++
++    fn const64_pool_amode(&mut self, c: u64) -> SyntheticAmode {
++        let constant = self
++            .lower_ctx
++            .use_constant(VCodeConstantData::U64(c.to_le_bytes()));
++        SyntheticAmode::ConstantOffset(constant)
++    }
++
+     fn ushr_i8x16_mask_for_const(&mut self, amt: u32) -> SyntheticAmode {
+         // When the shift amount is known, we can statically (i.e. at compile
+         // time) determine the mask to use and only emit that.
+diff -ruN a/cranelift-codegen/src/isa/x64/lower.isle b/cranelift-codegen/src/isa/x64/lower.isle
+--- a/cranelift-codegen/src/isa/x64/lower.isle	2026-12-01 01:37:39.748642480 +0000
++++ b/cranelift-codegen/src/isa/x64/lower.isle	2026-12-01 01:37:39.768642451 +0000
+@@ -94,6 +94,13 @@
+ (rule iadd_base_case_32_or_64_lea -5 (lower (iadd (ty_32_or_64 ty) x y))
+       (x64_lea ty (to_amode_add (mem_flags_trusted_data) x y (zero_offset))))
+ 
++;; A 64-bit constant that does not fit in an `i32` immediate is read from the
++;; constant pool (`addq mem64(%rip), %reg`) instead of being materialized into a
++;; register that regalloc would then have to keep alive or spill.
++(rule iadd_const64_pool 2 (lower (iadd (ty_32_or_64 ty) x (u64_from_iconst c0)))
++      (if-let c (const64_poolable c0))
++      (x64_add ty x (RegMemImm.Mem (const64_pool_amode c))))
++
+ ;; APX: when the `has_apx` feature is enabled, use the NDD (new-data-
+ ;; destination) form of `add` for 64-bit adds. Unlike the legacy two-operand
+ ;; `add`, the NDD form writes its result to a fresh register encoded in the
+diff -ruN a/cranelift-codegen/src/lib.rs b/cranelift-codegen/src/lib.rs
+--- a/cranelift-codegen/src/lib.rs	2026-12-01 01:37:39.748642480 +0000
++++ b/cranelift-codegen/src/lib.rs	2026-12-01 01:37:39.758642466 +0000
+@@ -88,6 +88,8 @@
+ mod egraph;
+ mod inst_predicates;
+ mod isle_prelude;
++mod licm;
++mod vectorize;
+ mod nan_canonicalization;
+ mod opts;
+ mod ranges;
+diff -ruN a/cranelift-codegen/src/licm.rs b/cranelift-codegen/src/licm.rs
+--- a/cranelift-codegen/src/licm.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/cranelift-codegen/src/licm.rs	2026-12-01 01:37:39.776642440 +0000
+@@ -0,0 +1,1527 @@
++//! Loop-invariant code motion (LICM).
++//!
++//! Cranelift has no LICM pass. The egraph only hoists *pure expression* nodes,
++//! and it deliberately leaves loads in place, so a scalar loop that reloads an
++//! invariant value on every iteration (a coefficient, a bound, a base pointer)
++//! stays slow. This pass hoists instructions out of a loop into its preheader.
++//!
++//! An instruction moves only when all of its operands are available at the
++//! preheader and executing it there is safe:
++//!
++//! * pure arithmetic (`is_pure_for_egraph`) always qualifies: it cannot trap
++//!   and has no effect;
++//! * a load qualifies only when its flags are `readonly + notrap + can_move`
++//!   and no store in the loop can alias it.
++//!
++//! Aliasing is decided by *proven* non-aliasing, not by "no stores anywhere": a
++//! load whose address is a global value or a stack slot is unaffected by any
++//! store whose address is a different global value or stack slot. That is the
++//! shape that matters in practice (a coefficient in static data, a spilled
++//! local), and it is sound without a full alias analysis. Any other load is
++//! blocked as soon as the loop contains a store.
++//!
++//! The pass is on by default; `CLIF_NO_LICM=1` disables it (see `enabled`).
++
++use alloc::vec::Vec;
++
++use crate::dominator_tree::DominatorTree;
++use crate::flowgraph::ControlFlowGraph;
++use crate::inst_predicates::is_pure_for_egraph;
++use crate::ir::{Block, Function, Inst, InstructionData, Opcode, Value};
++use crate::loop_analysis::{Loop, LoopAnalysis};
++use crate::timing;
++
++/// Whether the pass is enabled at runtime.
++///
++/// This crate cannot see cranelift's `tunables` module, so the switch is read
++/// here instead. It is cached because the pass runs once per function.
++pub fn enabled() -> bool {
++    #[cfg(feature = "std")]
++    {
++        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ENABLED.get_or_init(|| std::env::var_os("CLIF_NO_LICM").is_none())
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        true
++    }
++}
++
++/// Whether to report each hoist (`CLIF_LICM_DEBUG`), read once.
++fn debug() -> bool {
++    #[cfg(feature = "std")]
++    {
++        static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *DEBUG.get_or_init(|| std::env::var_os("CLIF_LICM_DEBUG").is_some())
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        false
++    }
++}
++
++/// A load/store address identity, when it is statically known.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum AddrBase {
++    Global(crate::ir::GlobalValue),
++    StackSlot(crate::ir::StackSlot),
++}
++
++/// Hoist loop-invariant instructions out of every loop in `func`.
++pub fn do_licm(func: &mut Function) {
++    let _tt = timing::licm();
++
++    // A slot read here is only exempt from `readonly`/`can_move` if no call
++    // anywhere in the function can have kept its address, so this is a
++    // function-wide fact computed once, before any hoisting moves a definition.
++    let addresses = address_info(func);
++
++    // Creating a preheader rewrites the CFG, which invalidates the dominator
++    // tree and loop analysis. Rather than trying to patch them incrementally,
++    // each round rebuilds all three and handles one loop; a loop is only
++    // visited once, tracked by header, so the pass still terminates.
++    let mut done = alloc::collections::BTreeSet::new();
++    loop {
++        let cfg = ControlFlowGraph::with_function(func);
++        let domtree = DominatorTree::with_function(func, &cfg);
++        let mut loops = LoopAnalysis::new();
++        loops.compute(func, &cfg, &domtree);
++
++        // Collect first: the iterator borrows `loops`, which the body would
++        // also have to hand out for hoisting.
++        let headers: Vec<Block> = loops.loops().map(|l| loops.loop_header(l)).collect();
++        let mut progressed = false;
++        for header in headers {
++            if !done.insert(header) {
++                continue;
++            }
++            let Some((preheader, created)) = ensure_preheader(func, &cfg, header) else {
++                continue;
++            };
++            if created {
++                // The analyses above predate the new block, and `func` no
++                // longer matches them: rebuild, hoist into the fresh preheader,
++                // then restart the round so no later header is looked up in a
++                // stale CFG (an inserted block is outside its block range).
++                let cfg = ControlFlowGraph::with_function(func);
++                let domtree = DominatorTree::with_function(func, &cfg);
++                let mut loops = LoopAnalysis::new();
++                loops.compute(func, &cfg, &domtree);
++                if let Some(lp) = loops.loops().find(|l| loops.loop_header(*l) == header) {
++                    hoist_from_loop(func, &addresses, &domtree, &loops, lp, header, preheader);
++                }
++                progressed = true;
++                break;
++            }
++            let Some(lp) = loops.loops().find(|l| loops.loop_header(*l) == header) else {
++                continue;
++            };
++            if hoist_from_loop(func, &addresses, &domtree, &loops, lp, header, preheader) {
++                progressed = true;
++                break;
++            }
++        }
++        if !progressed {
++            break;
++        }
++    }
++}
++
++/// Return a block that executes exactly once per entry to `header`.
++///
++/// An existing single predecessor ending in an unconditional jump is already a
++/// preheader. Otherwise the edge from the header's immediate dominator is split
++/// with a fresh block: the idom of a loop header is outside the loop, so the new
++/// block runs once per entry.
++fn find_preheader(func: &Function, cfg: &ControlFlowGraph, header: Block) -> Option<Block> {
++    let mut preds = Vec::new();
++    for block in func.layout.blocks() {
++        if block == header {
++            continue;
++        }
++        if cfg.succ_iter(block).any(|s| s == header) {
++            preds.push(block);
++        }
++    }
++
++    // A single predecessor that jumps unconditionally to the header runs
++    // exactly once per entry, which is all a preheader has to guarantee.
++    if preds.len() == 1 {
++        let pred = preds[0];
++        if cfg.succ_iter(pred).count() == 1 {
++            if let Some(term) = func.layout.last_inst(pred) {
++                if matches!(func.dfg.insts[term], InstructionData::Jump { .. }) {
++                    return Some(pred);
++                }
++            }
++        }
++    }
++    None
++}
++
++/// Return a block that executes exactly once per entry to `header`.
++///
++/// An existing single predecessor ending in an unconditional jump is already a
++/// preheader. Otherwise a new block is inserted after the header's immediate
++/// dominator and *every* edge from outside the loop is redirected through it,
++/// carrying its arguments into the new block's parameters.
++///
++/// Redirecting only the idom edge is not enough: a second outside predecessor
++/// would keep jumping straight to the header, and an instruction hoisted into
++/// the preheader would not have run on that path.
++///
++/// Returns the preheader and whether it had to be created. Every edge is
++/// validated before any of them is rewritten: a split jump table or an
++/// exception edge anywhere among the entries abandons the whole attempt with
++/// the CFG untouched.
++fn ensure_preheader(func: &mut Function, cfg: &ControlFlowGraph, header: Block) -> Option<(Block, bool)> {
++    if let Some(p) = find_preheader(func, cfg, header) {
++        return Some((p, false));
++    }
++
++    let domtree = DominatorTree::with_function(func, cfg);
++    let idom = domtree.idom(header)?;
++    if idom == header {
++        return None;
++    }
++
++    let outside: Vec<Block> = func
++        .layout
++        .blocks()
++        .filter(|b| *b != header)
++        .filter(|b| cfg.succ_iter(*b).any(|s| s == header))
++        .filter(|b| !domtree.block_dominates(header, *b))
++        .collect();
++    if outside.is_empty() {
++        return None;
++    }
++
++    let params: Vec<Value> = func.dfg.block_params(header).to_vec();
++
++    // Pass 1: collect the edges to rewrite, without touching anything.
++    // `None` as the arm index means the predecessor's only edge is an
++    // unconditional jump.
++    let mut edges: Vec<(Inst, Option<usize>, Vec<crate::ir::BlockArg>)> = Vec::new();
++    for pred in &outside {
++        let term = func.layout.last_inst(*pred)?;
++        let block_call = |bc: &crate::ir::BlockCall| -> Option<Vec<crate::ir::BlockArg>> {
++            if bc.block(&func.dfg.value_lists) != header {
++                return None;
++            }
++            let carried: Vec<crate::ir::BlockArg> = bc.args(&func.dfg.value_lists).collect();
++            // Exception-handler arguments cannot be forwarded as plain values.
++            let plain = carried
++                .iter()
++                .all(|a| matches!(a, crate::ir::BlockArg::Value(_)));
++            (plain && carried.len() == params.len()).then_some(carried)
++        };
++        match &func.dfg.insts[term] {
++            InstructionData::Jump { destination, .. } => {
++                edges.push((term, None, block_call(destination)?));
++            }
++            InstructionData::Brif { blocks, .. } => {
++                let mut arms = 0usize;
++                for (i, bc) in blocks.iter().enumerate() {
++                    match block_call(bc) {
++                        Some(carried) => {
++                            edges.push((term, Some(i), carried));
++                            arms += 1;
++                        }
++                        None if bc.block(&func.dfg.value_lists) == header => return None,
++                        None => {}
++                    }
++                }
++                if arms == 0 {
++                    return None;
++                }
++            }
++            // Anything else (a jump table, an exception edge, ...) makes the
++            // loop unreachable from this entry without rewriting more than a
++            // block call, so leave the function alone.
++            _ => return None,
++        }
++    }
++    if edges.is_empty() {
++        return None;
++    }
++
++    // Pass 2: create the preheader and rewrite the collected edges.
++    let new_block = func.dfg.make_block();
++    func.layout.insert_block_after(new_block, idom);
++    // Each entry edge passes its own values to the header's phi nodes, so the
++    // preheader holds them in parameters of the same types and forwards them.
++    let new_params: Vec<Value> = params
++        .iter()
++        .map(|p| {
++            let ty = func.dfg.value_type(*p);
++            func.dfg.append_block_param(new_block, ty)
++        })
++        .collect();
++
++    let mut pool = core::mem::take(&mut func.dfg.value_lists);
++    for (inst, arm, carried) in edges {
++        match arm {
++            None => match &mut func.dfg.insts[inst] {
++                InstructionData::Jump { destination, .. } => {
++                    *destination = crate::ir::BlockCall::new(new_block, carried, &mut pool);
++                }
++                _ => debug_assert!(false, "validated a jump, rewrote something else"),
++            },
++            Some(i) => match &mut func.dfg.insts[inst] {
++                InstructionData::Brif { blocks, .. } => {
++                    blocks[i] = crate::ir::BlockCall::new(new_block, carried, &mut pool);
++                }
++                _ => debug_assert!(false, "validated an arm, rewrote something else"),
++            },
++        }
++    }
++    func.dfg.value_lists = pool;
++
++    let dest = crate::ir::BlockCall::new(
++        header,
++        new_params
++            .iter()
++            .map(|v| crate::ir::BlockArg::Value(*v))
++            .collect::<Vec<_>>(),
++        &mut func.dfg.value_lists,
++    );
++    let jump = func.dfg.make_inst(InstructionData::Jump {
++        opcode: Opcode::Jump,
++        destination: dest,
++    });
++    func.layout.append_inst(jump, new_block);
++
++    Some((new_block, true))
++}
++
++/// Hoist the invariants of `lp` into `preheader`.
++fn hoist_from_loop(
++    func: &mut Function,
++    addresses: &AddressInfo,
++    domtree: &DominatorTree,
++    loops: &LoopAnalysis,
++    lp: Loop,
++    header: Block,
++    preheader: Block,
++) -> bool {
++    let blocks: Vec<Block> = func
++        .layout
++        .blocks()
++        .filter(|b| loops.is_in_loop(*b, lp))
++        .collect();
++    if blocks.is_empty() {
++        return false;
++    }
++
++    // Values usable at the preheader without being hoisted: anything defined
++    // outside the loop. Header block parameters are deliberately NOT included:
++    // they are phi nodes that take a different value on the back edge, so they
++    // are only "available" at the preheader on the entry path, not inside the
++    // loop. Treating them as invariant is the classic LICM soundness bug.
++    let mut available_set = crate::entity::EntitySet::<Value>::new();
++
++    // Every store in the loop, with its address base when statically known.
++    let mut store_bases: Vec<AddrBase> = Vec::new();
++    let mut any_opaque_store = false;
++    let mut loop_has_call = false;
++    // Slots a call in this loop writes through a `StructReturn` pointer.
++    let mut sret_written: alloc::collections::BTreeSet<crate::ir::StackSlot> =
++        alloc::collections::BTreeSet::new();
++    for &block in &blocks {
++        for inst in func.layout.block_insts(block) {
++            let data = &func.dfg.insts[inst];
++            if data.opcode().is_call() {
++                loop_has_call = true;
++                sret_written.extend(sret_slots(func, data, &addresses.points_into));
++            }
++            if data.opcode().can_store() {
++                match addr_base(func, data) {
++                    Some(base) => store_bases.push(base),
++                    None => {
++                        any_opaque_store = true;
++                        // The address is not a plain `stack_addr`, but it may
++                        // still be a derived one (`addr + 8`) or arrive
++                        // through a block parameter. Anything it may point
++                        // into is written by this store.
++                        if let Some(addr) = store_address(data) {
++                            let addr = func.dfg.resolve_aliases(addr);
++                            if let Some(slots) = addresses.points_into.get(&addr) {
++                                for &slot in slots {
++                                    store_bases.push(AddrBase::StackSlot(slot));
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    let mut to_hoist: Vec<Inst> = Vec::new();
++
++    for &block in &blocks {
++        let insts: Vec<Inst> = func.layout.block_insts(block).collect();
++        for inst in insts {
++            let data = &func.dfg.insts[inst];
++            let op = data.opcode();
++            if op.is_branch() || op.is_return() || op.is_terminator() {
++                continue;
++            }
++
++            // Hoisting a trapping instruction would make it execute on paths
++            // that previously skipped the loop body entirely.
++            if op.can_trap() {
++                continue;
++            }
++
++            // `can_load()` also covers `atomic_load`, which is a
++            // sequentially-consistent operation: hoisting it would drop the
++            // ordering the loop was written for, not just move a read. Only an
++            // ordinary `load` is a candidate.
++            if op.can_load() && op == Opcode::Load {
++                let flags = data
++                    .memflags()
++                    .map(|f| func.dfg.mem_flags[f])
++                    .unwrap_or_else(crate::ir::MemFlagsData::trusted);
++                // A trapping load is not safe to speculate; cranelift also uses a
++                // trapping load for `volatile_load`, which must not move.
++                if !flags.notrap() {
++                    continue;
++                }
++                let base = addr_base(func, data);
++                let safe = match base {
++                    // A stack slot is written only by a store that names it, by
++                    // a store whose address may point into it, or -- when the
++                    // slot's address escaped the function -- by a call that
++                    // could have kept that address. Each case is checked, so a
++                    // slot that escapes only into a constructor call (the
++                    // `sret` pointer of `vec!`) stays hoistable out of a loop
++                    // that makes no calls of its own. That matters beyond the
++                    // load itself: the backend vectorizer cannot match a body
++                    // that reloads a `Vec` header on every iteration.
++                    Some(AddrBase::StackSlot(s)) => {
++                        let call_may_write = loop_has_call
++                            && (addresses.escapes.contains(&s) || sret_written.contains(&s));
++                        let lost_store_may_write = any_opaque_store
++                            && addresses.escapes_to_memory.contains(&s);
++                        !call_may_write
++                            && !lost_store_may_write
++                            && !store_bases.contains(&AddrBase::StackSlot(s))
++                    }
++                    // A global or stack slot is only clobbered by a store to the
++                    // same object; an opaque store may hit anything.
++                    Some(b) => {
++                        flags.readonly()
++                            && flags.can_move()
++                            && !any_opaque_store
++                            && !store_bases.contains(&b)
++                    }
++                    None => {
++                        flags.readonly()
++                            && flags.can_move()
++                            && store_bases.is_empty()
++                            && !any_opaque_store
++                    }
++                };
++                if !safe {
++                    continue;
++                }
++            } else if !is_pure_for_egraph(func, inst)
++                // `stack_addr` is flagged as having side effects because it
++                // reads the frame layout, but the address it yields is the same
++                // everywhere in the function, so hoisting it is safe. A load
++                // through such an address can only be hoisted once the address
++                // is available at the preheader, so this unblocks those loads.
++                && !matches!(data, InstructionData::StackAddr { .. })
++            {
++                continue;
++            }
++
++            let operands: &[Value] = data.arguments(&func.dfg.value_lists);
++            let all_available = operands.iter().all(|v| {
++                let v = func.dfg.resolve_aliases(*v);
++                available_set.contains(v)
++                    || match def_block(func, v) {
++                        // Defined outside this loop *and* before the preheader.
++                        // Outside-the-loop alone is not enough: a sibling
++                        // branch does not dominate the preheader.
++                        Some(b) => {
++                            !loops.is_in_loop(b, lp) && domtree.block_dominates(b, preheader)
++                        }
++                        // No defining instruction: a block parameter. Only a
++                        // parameter of the *preheader* itself is defined on the
++                        // path into the loop; any other parameter may be a
++                        // loop-carried phi whose value changes per iteration.
++                        None => match block_param_owner(func, v) {
++                            Some(b) => b == preheader,
++                            None => false,
++                        },
++                    }
++            });
++            if !all_available {
++                continue;
++            }
++
++            // An invariant whose operands are all available can itself be
++            // hoisted; its results then become available for later
++            // instructions, and blocks are visited in layout order so a
++            // definition is always seen before its uses.
++            to_hoist.push(inst);
++            for r in func.dfg.inst_results(inst) {
++                available_set.insert(*r);
++            }
++        }
++    }
++
++    #[cfg(feature = "std")]
++    if debug() && !to_hoist.is_empty() {
++        std::eprintln!(
++            "licm: hoisting {} inst(s) out of loop at {:?} into {:?}",
++            to_hoist.len(),
++            header,
++            preheader
++        );
++    }
++
++    if to_hoist.is_empty() {
++        return false;
++    }
++
++    // Insert before the preheader terminator, preserving relative order.
++    for inst in to_hoist {
++        func.layout.remove_inst(inst);
++        match func.layout.last_inst(preheader) {
++            Some(t) => func.layout.insert_inst(inst, t),
++            None => func.layout.append_inst(inst, preheader),
++        }
++    }
++    true
++}
++
++/// Static identity of a load/store address, when the base is a global value or
++/// a stack slot.
++fn addr_base(func: &Function, data: &InstructionData) -> Option<AddrBase> {
++    let addr = match data {
++        InstructionData::Load { arg, .. } | InstructionData::LoadNoOffset { arg, .. } => *arg,
++        // `store` operand order is `x` (value) then `p` (address); the address
++        // is `args[1]` (see `formats.store` / `store_no_offset` in
++        // `cranelift-codegen-meta/src/shared/instructions.rs`). `args[0]` is the
++        // stored value, which is not the address.
++        InstructionData::Store { args, .. } | InstructionData::StoreNoOffset { args, .. } => {
++            args[1]
++        }
++        _ => return None,
++    };
++    let addr = func.dfg.resolve_aliases(addr);
++    let inst = func.dfg.value_def(addr).inst()?;
++    match func.dfg.insts[inst] {
++        InstructionData::UnaryGlobalValue { global_value, .. } => {
++            Some(AddrBase::Global(global_value))
++        }
++        InstructionData::StackAddr { stack_slot, .. } => Some(AddrBase::StackSlot(stack_slot)),
++        _ => None,
++    }
++}
++
++/// The address operand of a store, whatever its shape.
++fn store_address(data: &InstructionData) -> Option<Value> {
++    match data {
++        InstructionData::Store { args, .. } | InstructionData::StoreNoOffset { args, .. } => {
++            Some(args[1])
++        }
++        _ => None,
++    }
++}
++
++/// Stack slots whose address escapes anywhere in `func`.
++///
++/// An address escapes when it reaches something that can keep it: a call
++/// argument, a value stored to memory, a return value, or (through address
++/// arithmetic) another one of those. A slot whose address never escapes can
++/// only be read and written through the addresses this function computes for
++/// it, so no call -- in the loop or before it -- can retain the address and
++/// write the slot later, and a load from it needs no `readonly` flag to be
++/// hoisted.
++///
++/// Addresses are followed through address arithmetic and through block
++/// parameters (cranelift threads stack addresses through phis constantly); a
++/// branch argument is not an escape by itself, only where the value ends up.
++fn address_info(func: &Function) -> AddressInfo {
++    type Slots = alloc::collections::BTreeSet<crate::ir::StackSlot>;
++    let mut escapes = Slots::new();
++    let mut escapes_to_memory = Slots::new();
++    // Values that are a stack address, and the slots they may point into.
++    let mut points_into: alloc::collections::BTreeMap<Value, Slots> =
++        alloc::collections::BTreeMap::new();
++    let taint = |v: Value, slot: crate::ir::StackSlot,
++                 points_into: &mut alloc::collections::BTreeMap<Value, Slots>| {
++        points_into.entry(v).or_default().insert(slot);
++    };
++
++    for block in func.layout.blocks() {
++        for inst in func.layout.block_insts(block) {
++            if let InstructionData::StackAddr { stack_slot, .. } = func.dfg.insts[inst] {
++                for &r in func.dfg.inst_results(inst) {
++                    taint(r, stack_slot, &mut points_into);
++                }
++            }
++        }
++    }
++
++    // A slot whose address is used by an instruction that can keep it has
++    // escaped.
++    let escapes_now = |slots: &Slots, escapes: &mut Slots| {
++        for &s in slots {
++            escapes.insert(s);
++        }
++    };
++
++    loop {
++        let insts: Vec<Inst> = func
++            .layout
++            .blocks()
++            .flat_map(|b| func.layout.block_insts(b).collect::<Vec<_>>())
++            .collect();
++        let mut changed = false;
++        for inst in insts {
++            let data = &func.dfg.insts[inst];
++            let op = data.opcode();
++            let args: Vec<Value> = data.arguments(&func.dfg.value_lists).to_vec();
++            let taint_of = |v: Value,
++                            points_into: &alloc::collections::BTreeMap<Value, Slots>| {
++                points_into
++                    .get(&func.dfg.resolve_aliases(v))
++                    .cloned()
++                    .unwrap_or_default()
++            };
++            // The address operand of a load/store is read through, not kept.
++            let addr_operand = match data {
++                InstructionData::Load { arg, .. } | InstructionData::LoadNoOffset { arg, .. } => {
++                    Some(func.dfg.resolve_aliases(*arg))
++                }
++                InstructionData::Store { args, .. }
++                | InstructionData::StoreNoOffset { args, .. } => {
++                    Some(func.dfg.resolve_aliases(args[1]))
++                }
++                _ => None,
++            };
++            // An address that only reaches a `StructReturn` argument is
++            // written by the callee but not kept, so it has not escaped.
++            let sret = if op.is_call() {
++                sret_slots(func, data, &points_into)
++            } else {
++                alloc::collections::BTreeSet::new()
++            };
++            let kept: Slots = args
++                .iter()
++                .filter(|v| Some(func.dfg.resolve_aliases(**v)) != addr_operand)
++                .flat_map(|v| taint_of(*v, &points_into))
++                .filter(|s| !sret.contains(s))
++                .collect();
++            // Successor arguments become block parameters, and the parameters
++            // are judged where they are used. This runs for every branching
++            // instruction *including* `try_call`/`try_call_indirect`, which are
++            // calls and branches at once: the SSA builder appends live
++            // variables to their successor arguments, so an address forwarded
++            // through one reaches a parameter exactly like a jump's.
++            if op.is_branch() {
++                for dest in data
++                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
++                    .into_iter()
++                {
++                    let dest_block = dest.block(&func.dfg.value_lists);
++                    let params: Vec<Value> = func.dfg.block_params(dest_block).to_vec();
++                    for (param, arg) in params.iter().zip(dest.args(&func.dfg.value_lists)) {
++                        let Some(arg) = arg.as_value() else {
++                            continue;
++                        };
++                        for slot in taint_of(arg, &points_into) {
++                            let before = points_into.get(param).map_or(0, |s| s.len());
++                            taint(*param, slot, &mut points_into);
++                            changed |= points_into.get(param).map_or(0, |s| s.len()) != before;
++                        }
++                    }
++                }
++            }
++            if op.can_load() || op.can_store() || op.is_call() || op.is_return() {
++                // Everything except the address operand is kept by someone the
++                // analysis cannot see into. For a `try_call` this is its own
++                // argument list; its successors were handled above.
++                escapes_now(&kept, &mut escapes);
++                if op.can_store() || op == Opcode::TryCall || op == Opcode::TryCallIndirect {
++                    // An address written to memory can be read back later, so a
++                    // store whose provenance the analysis lost may reach it. An
++                    // unwind-capable call returns its values -- possibly a
++                    // pointer into one of its arguments -- through `TryCallRet`
++                    // block arguments, which this analysis does not follow, so
++                    // treat its arguments the same way.
++                    escapes_now(&kept, &mut escapes_to_memory);
++                }
++                // A call may return one of its pointer arguments (or a pointer
++                // derived from one), so a result of a call that received a stack
++                // address may point into the same slot. Taint the results so a
++                // later store through one blocks hoisting of that slot's loads
++                // (a store through the result is opaque to `addr_base`).
++                if op.is_call() && !kept.is_empty() {
++                    for &r in func.dfg.inst_results(inst) {
++                        for slot in kept.iter().copied() {
++                            let before = points_into.get(&r).map_or(0, |s| s.len());
++                            taint(r, slot, &mut points_into);
++                            changed |= points_into.get(&r).map_or(0, |s| s.len()) != before;
++                        }
++                    }
++                }
++                continue;
++            }
++            if op.is_branch() {
++                continue;
++            }
++            // Address arithmetic and anything else that computes a derived
++            // value keeps the address, so the results inherit it.
++            if kept.is_empty() {
++                continue;
++            }
++            if op.can_trap() {
++                escapes_now(&kept, &mut escapes);
++                continue;
++            }
++            for &r in func.dfg.inst_results(inst) {
++                for slot in kept.iter().copied() {
++                    let before = points_into.get(&r).map_or(0, |s| s.len());
++                    taint(r, slot, &mut points_into);
++                    changed |= points_into.get(&r).map_or(0, |s| s.len()) != before;
++                }
++            }
++        }
++        if !changed {
++            break;
++        }
++    }
++    AddressInfo {
++        escapes,
++        escapes_to_memory,
++        points_into,
++    }
++}
++
++/// Which stack slots an address may point into, per value, plus the set whose
++/// address escaped somewhere in the function.
++struct AddressInfo {
++    escapes: alloc::collections::BTreeSet<crate::ir::StackSlot>,
++    /// Slots whose address was stored to memory. Only those can be reached by
++    /// a store whose address provenance the analysis lost (a pointer read back
++    /// out of memory), so they are tracked apart from the general escape set.
++    escapes_to_memory: alloc::collections::BTreeSet<crate::ir::StackSlot>,
++    /// For a value that *is* a stack address (possibly derived, possibly
++    /// arrived through a block parameter), the slots it may point into.
++    points_into: alloc::collections::BTreeMap<Value, alloc::collections::BTreeSet<crate::ir::StackSlot>>,
++}
++
++/// Slots whose address is passed as a `StructReturn` argument of `inst`.
++///
++/// A `StructReturn` pointer is written by the callee and not captured, so an
++/// address that only reaches one is not kept by the callee. Without this a
++/// `Vec` built by `vec![]` (which returns through an sret pointer) counts as
++/// escaping, and every load of its header stops being hoistable out of a loop
++/// that also makes calls.
++fn sret_slots(
++    func: &Function,
++    data: &InstructionData,
++    points_into: &alloc::collections::BTreeMap<
++        Value,
++        alloc::collections::BTreeSet<crate::ir::StackSlot>,
++    >,
++) -> alloc::collections::BTreeSet<crate::ir::StackSlot> {
++    let (sig, args) = match data {
++        InstructionData::Call { func_ref, args, .. } => {
++            (&func.dfg.signatures[func.dfg.ext_funcs[*func_ref].signature], *args)
++        }
++        InstructionData::CallIndirect { sig_ref, args, .. } => {
++            (&func.dfg.signatures[*sig_ref], *args)
++        }
++        _ => return alloc::collections::BTreeSet::new(),
++    };
++    let mut out = alloc::collections::BTreeSet::new();
++    for (i, param) in sig.params.iter().enumerate() {
++        if param.purpose != crate::ir::ArgumentPurpose::StructReturn {
++            continue;
++        }
++        let Some(v) = args.get(i, &func.dfg.value_lists) else {
++            continue;
++        };
++        if let Some(slots) = points_into.get(&func.dfg.resolve_aliases(v)) {
++            out.extend(slots.iter().copied());
++        }
++    }
++    out
++}
++
++/// Block that defines `value`, if it is defined by an instruction.
++fn def_block(func: &Function, value: Value) -> Option<Block> {
++    let value = func.dfg.resolve_aliases(value);
++    func.layout.inst_block(func.dfg.value_def(value).inst()?)
++}
++
++/// Block that owns `value` as a parameter, if it is a block parameter.
++fn block_param_owner(func: &Function, value: Value) -> Option<Block> {
++    let value = func.dfg.resolve_aliases(value);
++    if !matches!(func.dfg.value_def(value), crate::ir::ValueDef::Param(..)) {
++        return None;
++    }
++    func.layout
++        .blocks()
++        .find(|b| func.dfg.block_params(*b).contains(&value))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::cursor::{Cursor, FuncCursor};
++    use crate::ir::types::{I32, I64};
++    use crate::ir::{InstBuilder, ValueDef};
++
++    /// The fixtures must be valid CLIF IR: the pass may assume its input satisfies
++    /// the same invariants the compiler's own verifier enforces, so a fixture
++    /// the verifier would reject proves nothing.
++    fn verify(func: &Function) {
++        let flags = crate::settings::Flags::new(crate::settings::builder());
++        if let Err(errors) = crate::verifier::verify_function(func, &flags) {
++            panic!("fixture is not valid CLIF IR:\n{}", errors);
++        }
++    }
++
++    /// True when every value operand is defined in a block that dominates its
++    /// use: the SSA invariant the CLIF register allocator relies on.
++    fn ssa_dominates(func: &Function) -> bool {
++        let cfg = ControlFlowGraph::with_function(func);
++        let domtree = DominatorTree::with_function(func, &cfg);
++        for block in func.layout.blocks() {
++            for inst in func.layout.block_insts(block) {
++                for arg in func.dfg.inst_values(inst) {
++                    let arg = func.dfg.resolve_aliases(arg);
++                    let def = match func.dfg.value_def(arg) {
++                        ValueDef::Param(pb, _) => pb,
++                        ValueDef::Result(di, _) => match func.layout.inst_block(di) {
++                            Some(b) => b,
++                            None => return false,
++                        },
++                        ValueDef::Union(..) => return false,
++                    };
++                    if !domtree.block_dominates(def, block) {
++                        return false;
++                    }
++                }
++            }
++        }
++        true
++    }
++
++    /// A loop header with two predecessors from *outside* the loop. Splitting
++    /// only the idom edge leaves the second entry bypassing the new preheader.
++    ///
++    /// ```text
++    /// entry --brif--> header          (entry is the idom and one entry edge)
++    ///   \-----------> bx --jump--> header   (a second entry edge)
++    /// header --brif--> body --jump--> header   (back edge)
++    ///   \-----------> exit
++    /// ```
++    fn two_entry_loop() -> (Function, Block, Block, Block) {
++        let mut func = Function::new();
++        func.signature.returns.push(crate::ir::AbiParam::new(I64));
++        let entry = func.dfg.make_block();
++        let bx = func.dfg.make_block();
++        let header = func.dfg.make_block();
++        let body = func.dfg.make_block();
++        let exit = func.dfg.make_block();
++
++        let mut cur = FuncCursor::new(&mut func);
++
++        cur.insert_block(entry);
++        let cond = cur.ins().iconst(I32, 1);
++        let k = cur.ins().iconst(I64, 7);
++        let one = cur.ins().iconst(I64, 1);
++        // Distinct constants per entry: a preheader that mixes the two up
++        // forwards the wrong induction value into the loop.
++        let from_entry = cur.ins().iconst(I64, 100);
++        cur.ins().brif(cond, header, &[from_entry.into()], bx, &[]);
++
++        cur.insert_block(bx);
++        let from_bx = cur.ins().iconst(I64, 200);
++        cur.ins().jump(header, &[from_bx.into()]);
++
++        cur.insert_block(header);
++        let i = cur.func.dfg.append_block_param(header, I64);
++        // Invariant: both operands are defined in `entry`, outside the loop.
++        let inv = cur.ins().iadd(k, one);
++        let cond2 = cur.ins().iconst(I32, 1);
++        cur.ins().brif(cond2, body, &[], exit, &[]);
++
++        cur.insert_block(body);
++        let _ = cur.ins().iadd(inv, i);
++        cur.ins().jump(header, &[i.into()]);
++
++        cur.insert_block(exit);
++        cur.ins().return_(&[inv]);
++
++        drop(cur);
++        (func, header, entry, bx)
++    }
++
++    /// The value a `dest` block is entered with, from whichever terminator.
++    fn block_args_into(func: &Function, dest: Block) -> Vec<(Block, Value)> {
++        let mut out = Vec::new();
++        for block in func.layout.blocks() {
++            let Some(term) = func.layout.last_inst(block) else {
++                continue;
++            };
++            let data = &func.dfg.insts[term];
++            for dst in data
++                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
++                .into_iter()
++            {
++                if dst.block(&func.dfg.value_lists) != dest {
++                    continue;
++                }
++                for arg in dst.args(&func.dfg.value_lists) {
++                    if let Some(v) = arg.as_value() {
++                        out.push((block, v));
++                    }
++                }
++            }
++        }
++        out
++    }
++
++    #[test]
++    fn licm_routes_every_entry_through_one_preheader() {
++        let (mut func, header, entry, bx) = two_entry_loop();
++        verify(&func);
++        assert!(ssa_dominates(&func), "input CFG should already be SSA-dominant");
++        let blocks_before = func.layout.blocks().count();
++
++        do_licm(&mut func);
++
++        assert_eq!(
++            func.layout.blocks().count(),
++            blocks_before + 1,
++            "a loop header with two entries still needs a preheader"
++        );
++        let cfg = ControlFlowGraph::with_function(&func);
++        let domtree = DominatorTree::with_function(&func, &cfg);
++        // The back edge from `body` is a predecessor too; what matters is that
++        // the header keeps exactly one entry from *outside* the loop.
++        let outside: Vec<Block> = func
++            .layout
++            .blocks()
++            .filter(|b| cfg.succ_iter(*b).any(|s| s == header))
++            .filter(|b| !domtree.block_dominates(header, *b))
++            .collect();
++        assert_eq!(outside.len(), 1, "the header kept a direct entry edge");
++        let preheader = outside[0];
++        assert_eq!(
++            cfg.succ_iter(preheader).collect::<Vec<_>>(),
++            vec![header],
++            "the preheader must fall straight into the header"
++        );
++        assert_eq!(
++            cfg.pred_iter(preheader).count(),
++            2,
++            "both former entries must now go through the preheader"
++        );
++        // Each entry's own value must arrive at the preheader's parameter: the
++        // header's phi argument has to keep coming from the edge that carried
++        // it, not from the other one.
++        let params = func.dfg.block_params(preheader);
++        assert_eq!(params.len(), 1, "the preheader must mirror the header phi");
++        let incoming = block_args_into(&func, preheader);
++        assert_eq!(incoming.len(), 2, "one argument per entry edge");
++        for (pred, value) in incoming {
++            let expected = if pred == bx { bx } else { entry };
++            assert_eq!(
++                def_block(&func, value),
++                Some(expected),
++                "the preheader parameter took its value from the wrong entry"
++            );
++        }
++        assert!(
++            ssa_dominates(&func),
++            "the preheader does not dominate every entry to the loop, so a \
++             hoisted value is undefined on the other entry path (regalloc \
++             reports `EntryLivein`)"
++        );
++    }
++
++    /// A load from a stack slot whose address never leaves the loop is
++    /// invariant even when the loop contains an opaque store: no store can name
++    /// that slot. `notrap`-only flags are deliberate -- cranelift emits
++    /// `load.i64 notrap` for these, without `readonly`/`can_move`.
++    #[test]
++    fn licm_hoists_a_private_slot_load_past_an_opaque_store() {
++        use crate::ir::immediates::Offset32;
++        use crate::ir::{MemFlagsData, StackSlotData, StackSlotKind};
++
++        let (mut func, entry, header, body, load, _slot) = private_slot_loop(false);
++        verify(&func);
++        assert!(ssa_dominates(&func), "input CFG should already be SSA-dominant");
++
++        do_licm(&mut func);
++
++        let moved_to = func.layout.inst_block(load).expect("load has a block");
++        assert_ne!(moved_to, body, "the private-slot load stayed in the body");
++        let cfg = ControlFlowGraph::with_function(&func);
++        let domtree = DominatorTree::with_function(&func, &cfg);
++        assert!(
++            !domtree.block_dominates(header, moved_to),
++            "the load moved to {:?}, which is still inside the loop",
++            moved_to
++        );
++        assert_eq!(
++            cfg.pred_iter(moved_to).count(),
++            1,
++            "the hoisted load landed in a block that runs more than once per entry"
++        );
++        let _ = entry;
++        assert!(ssa_dominates(&func), "hoisting broke SSA dominance");
++    }
++
++    /// One entry is a conditional branch, the other a jump table. The table
++    /// edge cannot be split, so the whole attempt must be abandoned with the
++    /// CFG untouched -- redirecting the conditional edge first would leave it
++    /// pointing at a block that is not in the layout.
++    #[test]
++    fn licm_leaves_the_cfg_alone_when_an_entry_is_a_jump_table() {
++        use crate::ir::{BlockArg, BlockCall, JumpTableData};
++
++        let mut func = Function::new();
++        let entry = func.dfg.make_block();
++        let bx = func.dfg.make_block();
++        let header = func.dfg.make_block();
++        let body = func.dfg.make_block();
++        let exit = func.dfg.make_block();
++        let mut cur = FuncCursor::new(&mut func);
++
++        cur.insert_block(entry);
++        let cond = cur.ins().iconst(I32, 1);
++        let five = cur.ins().iconst(I64, 5);
++        // Well-formed conditional entry: the header parameter is carried.
++        cur.ins()
++            .brif(cond, header, &[five.into()], bx, &[]);
++
++        cur.insert_block(bx);
++        let idx = cur.ins().iconst(I32, 0);
++        let six = cur.ins().iconst(I64, 6);
++        let arg: [BlockArg; 1] = [six.into()];
++        let mut pool = core::mem::take(&mut cur.func.dfg.value_lists);
++        let call = BlockCall::new(header, arg, &mut pool);
++        cur.func.dfg.value_lists = pool;
++        let table = cur
++            .func
++            .create_jump_table(JumpTableData::new(call, &[call]));
++        cur.ins().br_table(idx, table);
++
++        cur.insert_block(header);
++        let i = cur.func.dfg.append_block_param(header, I64);
++        let one = cur.ins().iconst(I64, 1);
++        let inv = cur.ins().iadd(i, one);
++        let cond2 = cur.ins().iconst(I32, 1);
++        cur.ins().brif(cond2, body, &[], exit, &[]);
++
++        cur.insert_block(body);
++        let _ = cur.ins().iadd(inv, i);
++        cur.ins().jump(header, &[i.into()]);
++
++        cur.insert_block(exit);
++        cur.ins().return_(&[]);
++        drop(cur);
++
++        verify(&func);
++        verify(&func);
++        assert!(ssa_dominates(&func), "input CFG should already be SSA-dominant");
++        let before: Vec<Block> = func.layout.blocks().collect();
++        do_licm(&mut func);
++
++        assert_eq!(
++            func.layout.blocks().collect::<Vec<_>>(),
++            before,
++            "an unsupported entry must leave the block layout untouched"
++        );
++        // The conditional entry still targets the header directly.
++        let cfg = ControlFlowGraph::with_function(&func);
++        assert!(
++            cfg.pred_iter(header).any(|p| p.block == entry),
++            "the conditional entry was redirected even though the table entry was not"
++        );
++    }
++
++    /// The loop writes the slot through a *derived* address. `addr_base` cannot
++    /// name it, so only the address taint says which slot the store hits; a load
++    /// that ignored it would return the value from before the loop.
++    #[test]
++    fn licm_keeps_a_load_the_loop_writes_through_a_derived_address() {
++        use crate::ir::immediates::Offset32;
++        use crate::ir::{MemFlagsData, StackSlotData, StackSlotKind};
++
++        let mut func = Function::new();
++        let slot = func.create_sized_stack_slot(StackSlotData::new(
++            StackSlotKind::ExplicitSlot,
++            16u32,
++            0,
++        ));
++        let entry = func.dfg.make_block();
++        let header = func.dfg.make_block();
++        let body = func.dfg.make_block();
++        let exit = func.dfg.make_block();
++        let flags = MemFlagsData::new().with_notrap();
++        let mut cur = FuncCursor::new(&mut func);
++
++        cur.insert_block(entry);
++        let addr = cur.ins().stack_addr(I64, slot, 0);
++        let zero = cur.ins().iconst(I64, 0);
++        cur.ins().store(flags, zero, addr, Offset32::new(0));
++        cur.ins().jump(header, &[]);
++
++        cur.insert_block(header);
++        let cond = cur.ins().iconst(I32, 1);
++        cur.ins().brif(cond, body, &[], exit, &[]);
++
++        cur.insert_block(body);
++        let load = cur.ins().load(I64, flags, addr, Offset32::new(0));
++        let one = cur.ins().iconst(I64, 1);
++        let bumped = cur.ins().iadd_imm_u(addr, 0);
++        cur.ins().store(flags, one, bumped, Offset32::new(0));
++        // Consumed inside the body: the exit block is reachable without the
++        // body running, so returning the load from it would not be valid SSA.
++        let _ = cur.ins().iadd(load, one);
++        cur.ins().jump(header, &[]);
++
++        cur.insert_block(exit);
++        cur.ins().return_(&[]);
++        drop(cur);
++        let load = func.dfg.value_def(load).inst().expect("load result");
++
++        verify(&func);
++        assert!(ssa_dominates(&func), "input CFG should already be SSA-dominant");
++        do_licm(&mut func);
++
++        assert_eq!(
++            func.layout.inst_block(load),
++            Some(body),
++            "a load from a slot the loop writes through a derived address was hoisted"
++        );
++    }
++
++    /// `try_call` is a call *and* a branch. Its successor arguments carry the
++    /// SSA builder's live variables into block parameters, so an address
++    /// forwarded that way has to keep its provenance even though the
++    /// instruction's own argument list never mentions it. Both successors
++    /// matter: the normal return forwards one slot's address, the catch
++    /// handler forwards the other's.
++    ///
++    /// ```text
++    /// entry --> header --brif--> ta --try_call--> join(p)  --> header
++    ///                     \----> tb --try_call--> cleanup(q) --> header
++    /// ```
++    #[test]
++    fn licm_keeps_a_load_when_an_unwinding_call_forwards_the_address() {
++        use crate::ir::immediates::Offset32;
++        use crate::ir::{
++            AbiParam, BlockArg, BlockCall, ExceptionTableData, ExceptionTableItem, ExceptionTag,
++            ExtFuncData, ExternalName, MemFlagsData, Signature, StackSlotData, StackSlotKind,
++            UserExternalName,
++        };
++
++        let mut func = Function::new();
++        let slot_a = func.create_sized_stack_slot(StackSlotData::new(
++            StackSlotKind::ExplicitSlot,
++            8u32,
++            0,
++        ));
++        let slot_b = func.create_sized_stack_slot(StackSlotData::new(
++            StackSlotKind::ExplicitSlot,
++            8u32,
++            0,
++        ));
++        // Only a calling convention that supports exceptions may be the callee
++        // of a `try_call`.
++        let sig = func.import_signature(Signature::new(crate::isa::CallConv::SystemV));
++        let name = func.declare_imported_user_function(UserExternalName::new(0, 0));
++        let callee = func.import_function(ExtFuncData {
++            name: ExternalName::user(name),
++            signature: sig,
++            colocated: false,
++            patchable: false,
++        });
++        let tag = ExceptionTag::from_u32(0);
++
++        let entry = func.dfg.make_block();
++        let header = func.dfg.make_block();
++        let ta = func.dfg.make_block();
++        let tb = func.dfg.make_block();
++        let join = func.dfg.make_block();
++        let cleanup = func.dfg.make_block();
++        let exit = func.dfg.make_block();
++        let p = func.dfg.append_block_param(join, I64);
++        // A catch handler receives the exception payload first, then the live
++        // variables; `q` is the forwarded stack address.
++        let _payload0 = func.dfg.append_block_param(cleanup, I64);
++        let _payload1 = func.dfg.append_block_param(cleanup, I64);
++        let q = func.dfg.append_block_param(cleanup, I64);
++        let flags = MemFlagsData::new().with_notrap();
++        let mut cur = FuncCursor::new(&mut func);
++
++        cur.insert_block(entry);
++        let addr_a = cur.ins().stack_addr(I64, slot_a, 0);
++        let addr_b = cur.ins().stack_addr(I64, slot_b, 0);
++        cur.ins().jump(header, &[]);
++
++        cur.insert_block(header);
++        let cond = cur.ins().iconst(I32, 1);
++        cur.ins().brif(cond, ta, &[], tb, &[]);
++
++        // Each path forwards a *different* stack address as a live variable of
++        // the call's successors, which is how the SSA builder threads values
++        // across an unwinding call.
++        for (block, addr) in [(ta, addr_a), (tb, addr_b)] {
++            cur.insert_block(block);
++            let mut pool = core::mem::take(&mut cur.func.dfg.value_lists);
++            let normal = BlockCall::new(join, [BlockArg::Value(addr)], &mut pool);
++            let catch = BlockCall::new(
++                cleanup,
++                [
++                    BlockArg::TryCallExn(0),
++                    BlockArg::TryCallExn(1),
++                    BlockArg::Value(addr_b),
++                ],
++                &mut pool,
++            );
++            cur.func.dfg.value_lists = pool;
++            let et = cur.func.dfg.exception_tables.push(ExceptionTableData::new(
++                sig,
++                normal,
++                [ExceptionTableItem::Tag(tag, catch)],
++            ));
++            cur.ins().try_call(callee, &[], et);
++        }
++
++        // Both stores are inside the loop, so both loads must stay in it: the
++        // first is clobbered through the normal-return parameter, the second
++        // through the catch handler's.
++        cur.insert_block(join);
++        let one = cur.ins().iconst(I64, 1);
++        cur.ins().store(flags, one, p, Offset32::new(0));
++        let load_a = cur.ins().load(I64, flags, addr_a, Offset32::new(0));
++        let _ = cur.ins().iadd(load_a, one);
++        cur.ins().jump(header, &[]);
++
++        cur.insert_block(cleanup);
++        let one_again = cur.ins().iconst(I64, 1);
++        cur.ins().store(flags, one_again, q, Offset32::new(0));
++        let load_b = cur.ins().load(I64, flags, addr_b, Offset32::new(0));
++        let _ = cur.ins().iadd(load_b, one_again);
++        let again = cur.ins().iconst(I32, 1);
++        cur.ins().brif(again, header, &[], exit, &[]);
++
++        cur.insert_block(exit);
++        cur.ins().return_(&[]);
++        drop(cur);
++        let load_a = func.dfg.value_def(load_a).inst().expect("load result");
++        let load_b = func.dfg.value_def(load_b).inst().expect("load result");
++
++        verify(&func);
++        assert!(ssa_dominates(&func), "input CFG should already be SSA-dominant");
++        do_licm(&mut func);
++
++        assert_eq!(
++            func.layout.inst_block(load_a),
++            Some(join),
++            "a load was hoisted past a store through the normal-return parameter"
++        );
++        assert_eq!(
++            func.layout.inst_block(load_b),
++            Some(cleanup),
++            "a load was hoisted past a store through the catch handler's parameter"
++        );
++    }
++
++    /// A call *before* the loop can retain the slot's address and write through
++    /// it later, so an in-loop call that never mentions the address still makes
++    /// the slot's contents change under the loop. Hoisting the load would then
++    /// return the entry value forever.
++    #[test]
++    fn licm_keeps_a_load_when_the_address_escaped_before_the_loop() {
++        use crate::ir::immediates::Offset32;
++        use crate::ir::{
++            AbiParam, ExtFuncData, ExternalName, MemFlagsData, Signature, StackSlotData,
++            StackSlotKind, UserExternalName,
++        };
++
++        let mut func = Function::new();
++        let slot = func.create_sized_stack_slot(StackSlotData::new(
++            StackSlotKind::ExplicitSlot,
++            8u32,
++            0,
++        ));
++        // `retain(*mut u64)` before the loop, `bump()` inside it: the second
++        // call has no arguments, so only a function-wide escape analysis can
++        // connect it to the slot.
++        let mut retain_sig = Signature::new(func.signature.call_conv);
++        retain_sig.params.push(AbiParam::new(I64));
++        let retain_sig = func.import_signature(retain_sig);
++        let call_conv = func.signature.call_conv;
++        let bump_sig = func.import_signature(Signature::new(call_conv));
++        let retain_name = func.declare_imported_user_function(UserExternalName::new(0, 0));
++        let bump_name = func.declare_imported_user_function(UserExternalName::new(0, 1));
++        let retain = func.import_function(ExtFuncData {
++            name: ExternalName::user(retain_name),
++            signature: retain_sig,
++            colocated: false,
++            patchable: false,
++        });
++        let bump = func.import_function(ExtFuncData {
++            name: ExternalName::user(bump_name),
++            signature: bump_sig,
++            colocated: false,
++            patchable: false,
++        });
++
++        let entry = func.dfg.make_block();
++        let header = func.dfg.make_block();
++        let body = func.dfg.make_block();
++        let exit = func.dfg.make_block();
++        let flags = MemFlagsData::new().with_notrap();
++        let mut cur = FuncCursor::new(&mut func);
++
++        cur.insert_block(entry);
++        let addr = cur.ins().stack_addr(I64, slot, 0);
++        let zero = cur.ins().iconst(I64, 0);
++        let one = cur.ins().iconst(I64, 1);
++        cur.ins().store(flags, zero, addr, Offset32::new(0));
++        cur.ins().call(retain, &[addr]);
++        cur.ins().jump(header, &[]);
++
++        cur.insert_block(header);
++        let cond = cur.ins().iconst(I32, 1);
++        cur.ins().brif(cond, body, &[], exit, &[]);
++
++        cur.insert_block(body);
++        // The loop never stores to the slot, so the only thing that can stop
++        // the load being hoisted is the address the entry block handed to
++        // `retain`.
++        let load = cur.ins().load(I64, flags, addr, Offset32::new(0));
++        cur.ins().call(bump, &[]);
++        let _ = cur.ins().iadd(load, one);
++        cur.ins().jump(header, &[]);
++
++        cur.insert_block(exit);
++        cur.ins().return_(&[]);
++        drop(cur);
++        let load = func.dfg.value_def(load).inst().expect("load result");
++
++        verify(&func);
++        assert!(ssa_dominates(&func), "input CFG should already be SSA-dominant");
++        do_licm(&mut func);
++
++        assert_eq!(
++            func.layout.inst_block(load),
++            Some(body),
++            "a load from a slot whose address a pre-loop call kept was hoisted"
++        );
++    }
++
++    /// A pre-loop call that *returns* one of its pointer arguments. A store
++    /// through the returned alias inside the loop is opaque to `addr_base`, but
++    /// it still writes the slot, so the slot's load must not be hoisted — even
++    /// though the loop makes no call and the address was never stored to memory.
++    #[test]
++    fn licm_keeps_a_load_when_a_pre_loop_call_returns_its_address() {
++        use crate::ir::immediates::Offset32;
++        use crate::ir::{
++            AbiParam, ExtFuncData, ExternalName, MemFlagsData, Signature, StackSlotData,
++            StackSlotKind, UserExternalName,
++        };
++
++        let mut func = Function::new();
++        let slot = func.create_sized_stack_slot(StackSlotData::new(
++            StackSlotKind::ExplicitSlot,
++            8u32,
++            0,
++        ));
++        // `pass(*mut u64) -> *mut u64` returns its argument.
++        let mut pass_sig = Signature::new(func.signature.call_conv);
++        pass_sig.params.push(AbiParam::new(I64));
++        pass_sig.returns.push(AbiParam::new(I64));
++        let pass_sig = func.import_signature(pass_sig);
++        let pass_name = func.declare_imported_user_function(UserExternalName::new(0, 0));
++        let pass = func.import_function(ExtFuncData {
++            name: ExternalName::user(pass_name),
++            signature: pass_sig,
++            colocated: false,
++            patchable: false,
++        });
++
++        let entry = func.dfg.make_block();
++        let header = func.dfg.make_block();
++        let body = func.dfg.make_block();
++        let exit = func.dfg.make_block();
++        let flags = MemFlagsData::new().with_notrap();
++        let mut cur = FuncCursor::new(&mut func);
++
++        cur.insert_block(entry);
++        let addr = cur.ins().stack_addr(I64, slot, 0);
++        let zero = cur.ins().iconst(I64, 0);
++        let one = cur.ins().iconst(I64, 1);
++        cur.ins().store(flags, zero, addr, Offset32::new(0));
++        let call = cur.ins().call(pass, &[addr]);
++        let alias = cur.func.dfg.inst_results(call)[0];
++        cur.ins().jump(header, &[]);
++
++        cur.insert_block(header);
++        let cond = cur.ins().iconst(I32, 1);
++        cur.ins().brif(cond, body, &[], exit, &[]);
++
++        cur.insert_block(body);
++        let load = cur.ins().load(I64, flags, addr, Offset32::new(0));
++        // Store through the call-returned alias: opaque address, same slot.
++        cur.ins().store(flags, one, alias, Offset32::new(0));
++        let _ = cur.ins().iadd(load, one);
++        cur.ins().jump(header, &[]);
++
++        cur.insert_block(exit);
++        cur.ins().return_(&[]);
++        drop(cur);
++        let load = func.dfg.value_def(load).inst().expect("load result");
++
++        verify(&func);
++        assert!(ssa_dominates(&func), "input CFG should already be SSA-dominant");
++        do_licm(&mut func);
++
++        assert_eq!(
++            func.layout.inst_block(load),
++            Some(body),
++            "a load from a slot written through a pre-loop call's returned alias was hoisted"
++        );
++    }
++
++    /// The same loop, but storing to the slot: the load is no longer invariant.
++    #[test]
++    fn licm_keeps_a_private_slot_load_the_loop_stores() {
++        let (mut func, _entry, _header, body, load, slot) = private_slot_loop(true);
++        verify(&func);
++        assert!(ssa_dominates(&func), "input CFG should already be SSA-dominant");
++
++        do_licm(&mut func);
++
++        assert_eq!(
++            func.layout.inst_block(load),
++            Some(body),
++            "a load of a slot the loop stores to was hoisted (slot {:?})",
++            slot
++        );
++    }
++
++    /// ```text
++    /// entry: store 42 -> slot; jump header
++    /// header: brif cond -> body, exit
++    /// body: load slot; store v -> *p; jump header     (p is a dynamic address)
++    /// exit: return
++    /// ```
++    ///
++    /// With `store_slot` the body also stores to `slot`, which makes the load
++    /// vary per iteration.
++    fn private_slot_loop(
++        store_slot: bool,
++    ) -> (Function, Block, Block, Block, Inst, crate::ir::StackSlot) {
++        use crate::ir::immediates::Offset32;
++        use crate::ir::{MemFlagsData, StackSlotData, StackSlotKind};
++
++        let mut func = Function::new();
++        let slot = func.create_sized_stack_slot(StackSlotData::new(
++            StackSlotKind::ExplicitSlot,
++            8u32,
++            0,
++        ));
++        let entry = func.dfg.make_block();
++        let header = func.dfg.make_block();
++        let body = func.dfg.make_block();
++        let exit = func.dfg.make_block();
++
++        // `notrap` only: `readonly`/`can_move` would make the load hoistable
++        // through the generic path and hide the rule under test.
++        let flags = MemFlagsData::new().with_notrap();
++        let mut cur = FuncCursor::new(&mut func);
++
++        cur.insert_block(entry);
++        let addr = cur.ins().stack_addr(I64, slot, 0);
++        let forty_two = cur.ins().iconst(I64, 42);
++        cur.ins().store(flags, forty_two, addr, Offset32::new(0));
++        cur.ins().jump(header, &[]);
++
++        cur.insert_block(header);
++        let cond = cur.ins().iconst(I32, 1);
++        cur.ins().brif(cond, body, &[], exit, &[]);
++
++        cur.insert_block(body);
++        let load = cur.ins().load(I64, flags, addr, Offset32::new(0));
++        // A store through an address the pass cannot name: it may write
++        // anything it can reach, so only a private slot survives it.
++        let dyn_addr = cur.ins().iconst(I64, 0x1000);
++        cur.ins().store(flags, load, dyn_addr, Offset32::new(0));
++        if store_slot {
++            cur.ins().store(flags, load, addr, Offset32::new(0));
++        }
++        cur.ins().jump(header, &[]);
++
++        cur.insert_block(exit);
++        cur.ins().return_(&[]);
++        drop(cur);
++        let load = func.dfg.value_def(load).inst().expect("load result");
++        (func, entry, header, body, load, slot)
++    }
++
++    /// `addr_base` must classify the store's **destination** (`args[1]`), not
++    /// the stored value (`args[0]`). Each case pins one side: a static value
++    /// stored through a dynamic pointer must be `None`, and a dynamic value
++    /// stored into a static stack slot must be `Some(StackSlot)`. Reading the
++    /// value operand inverts both and fails.
++    #[test]
++    fn addr_base_uses_store_destination() {
++        use crate::ir::immediates::Offset32;
++        use crate::ir::{MemFlagsData, StackSlotData, StackSlotKind};
++
++        let mut func = Function::new();
++        let entry = func.dfg.make_block();
++        let slot = func.create_sized_stack_slot(StackSlotData::new(
++            StackSlotKind::ExplicitSlot,
++            8u32,
++            0,
++        ));
++        let flags = MemFlagsData::trusted();
++        let mut cur = FuncCursor::new(&mut func);
++        cur.insert_block(entry);
++        // A statically-known address (the stack slot) and a dynamic pointer (a
++        // constant address value, i.e. not a `StackAddr`/`GlobalValue`).
++        let static_addr = cur.ins().stack_addr(I64, slot, 0);
++        let dyn_addr = cur.ins().iconst(I64, 0x1000);
++        let dyn_val = cur.ins().iconst(I64, 42);
++        // Static value, dynamic destination.
++        let st_static_value_dynamic_dest =
++            cur.ins().store(flags, static_addr, dyn_addr, Offset32::new(0));
++        // Dynamic value, static destination.
++        let st_dynamic_value_static_dest =
++            cur.ins().store(flags, dyn_val, static_addr, Offset32::new(0));
++        cur.ins().return_(&[]);
++        drop(cur);
++
++        assert!(
++            addr_base(&func, &func.dfg.insts[st_static_value_dynamic_dest]).is_none(),
++            "addr_base classified the stored value, not the dynamic destination"
++        );
++        assert!(
++            matches!(
++                addr_base(&func, &func.dfg.insts[st_dynamic_value_static_dest]),
++                Some(AddrBase::StackSlot(s)) if s == slot
++            ),
++            "addr_base missed the static stack-slot destination"
++        );
++    }
++}
+diff -ruN a/cranelift-codegen/src/machinst/abi.rs b/cranelift-codegen/src/machinst/abi.rs
+--- a/cranelift-codegen/src/machinst/abi.rs	2026-12-01 01:37:39.749642479 +0000
++++ b/cranelift-codegen/src/machinst/abi.rs	2026-12-01 01:37:39.772642445 +0000
+@@ -1126,6 +1126,13 @@
+         (ints, floats)
+     }
+ 
++    /// Whether `gen_prologue_frame_setup` sets up a frame pointer for this
++    /// frame: the setup area is 16 bytes with one (saved FP and return
++    /// address) and 8 without.
++    pub fn has_frame_pointer(&self) -> bool {
++        self.setup_area_size > 8
++    }
++
+     /// The size of FP to SP while the frame is active (not during prologue
+     /// setup or epilogue tear down).
+     pub fn active_size(&self) -> u32 {
+diff -ruN a/cranelift-codegen/src/machinst/compile.rs b/cranelift-codegen/src/machinst/compile.rs
+--- a/cranelift-codegen/src/machinst/compile.rs	2026-12-01 01:37:39.749642479 +0000
++++ b/cranelift-codegen/src/machinst/compile.rs	2026-12-01 01:37:39.772642445 +0000
+@@ -63,7 +63,7 @@
+             RegallocAlgorithm::SinglePass => Algorithm::Fastalloc,
+         };
+ 
+-        regalloc2::run_with_ctx(&vcode, vcode.abi.machine_env(), &options, regalloc_ctx)
++        let out = regalloc2::run_with_ctx(&vcode, vcode.abi.machine_env(), &options, regalloc_ctx)
+             .map_err(|err| {
+                 log::error!(
+                     "Register allocation error for vcode\n\
+@@ -75,6 +75,23 @@
+                 err
+             })
+             .expect("register allocation");
++        // `std::env::var` locks a global map, and this runs once per function.
++        static REGALLOC_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        if *REGALLOC_DEBUG.get_or_init(|| std::env::var_os("CLIF_REGALLOC_DEBUG").is_some()) {
++            let output = &regalloc_ctx.output;
++            let stack_ops = output.allocs.iter().filter(|a| a.as_stack().is_some()).count();
++            if output.num_spillslots > 0 {
++                eprintln!(
++                    "[ra] name={:?} clif_insts={} vcode_insts={} spillslots={} edits={} stack_ops={}",
++                    f.name,
++                    f.dfg.num_insts(),
++                    vcode.num_insts(),
++                    output.num_spillslots,
++                    output.edits.len(),
++                    stack_ops,
++                );
++            }
++        }
+     }
+ 
+     // Run the regalloc checker, if requested.
+diff -ruN a/cranelift-codegen/src/machinst/mod.rs b/cranelift-codegen/src/machinst/mod.rs
+--- a/cranelift-codegen/src/machinst/mod.rs	2026-12-01 01:37:39.750642477 +0000
++++ b/cranelift-codegen/src/machinst/mod.rs	2026-12-01 01:37:39.772642445 +0000
+@@ -108,6 +108,16 @@
+ }
+ 
+ impl MachMemFlags {
++    /// Return the raw bit representation.
++    pub const fn bits(self) -> u16 {
++        self.bits
++    }
++
++    /// Reconstruct flags from a raw bit representation.
++    pub const fn from_bits(bits: u16) -> Self {
++        Self { bits }
++    }
++
+     /// Create a new empty set of flags.
+     pub const fn new() -> Self {
+         Self { bits: 0 }.with_trap_code(Some(TrapCode::HEAP_OUT_OF_BOUNDS))
+diff -ruN a/cranelift-codegen/src/timing.rs b/cranelift-codegen/src/timing.rs
+--- a/cranelift-codegen/src/timing.rs	2026-12-01 01:37:39.753642473 +0000
++++ b/cranelift-codegen/src/timing.rs	2026-12-01 01:37:39.770642448 +0000
+@@ -29,6 +29,10 @@
+         /// The amount of profiled passes.
+         pub const NUM_PASSES: usize = Pass::None as usize;
+ 
++        /// All defined passes, in index order. Used by out-of-tree profilers
++        /// that accumulate per-pass totals by index.
++        pub const ALL_PASSES: [Pass; NUM_PASSES] = [$(Pass::$pass,)+];
++
+         const DESCRIPTIONS: [&str; NUM_PASSES] = [ $($desc),+ ];
+ 
+         $(
+diff -ruN a/cranelift-codegen/src/vectorize.rs b/cranelift-codegen/src/vectorize.rs
+--- a/cranelift-codegen/src/vectorize.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/cranelift-codegen/src/vectorize.rs	2026-12-01 01:37:39.776642440 +0000
+@@ -0,0 +1,2050 @@
++//! Vectorize one canonical map loop to a 4-lane `I32X4` body.
++//!
++//! This runs **after the egraph** (see `context.rs`), where the loop is in SSA
++//! form with a block-parameter induction. The earlier `cranelift-opt` pipeline runs
++//! before the egraph, where the induction is still a stack slot, so this must
++//! live in the backend.
++//!
++//! Target: header `H(i: i64)` brifs on a trip `i < n` (constant or a
++//! loop-invariant runtime bound); single-block
++//! body `B` computes `c[i] = (a[i] OP b[i]) [* K]`, `c[i] = a[i] OP K`, or
++//! `c[i] = a[i] OP s` (loop-invariant scalar) for
++//! loop-invariant base
++//! pointers, `addr = base + (i << 2)` (u32 lanes), then `i += 1` and jumps `H`.
++//!
++//! The transform never edits `H`/`B`. It inserts a runtime disjointness guard
++//! plus a vector loop:
++//!   P -> G (guard) -> { H(0) [overlap: scalar] | VH(0) [disjoint] }
++//!   VH(i): `i+4 <= n` ? VB(i) : H(i)          (original `H` is the scalar tail)
++//!   VB(i): 16-byte load A/B, xor, `imul.i32x4` by `splat(K)`, 16-byte store C,
++//!          `i += 4`, jump VH(i)
++//!
++//! The guard proves the stored buffer is disjoint from both loaded buffers over
++//! the whole loop (`|dst - src| >= n*4` unsigned); distinct base pointers are
++//! *not* enough (`dst = src + 1` overlaps). `H`/`B` are reused as the scalar
++//! tail and overlap fallback, so there is no scalar-loop duplication and no SSA
++//! value is deleted.
++
++use alloc::vec::Vec;
++
++use crate::cursor::{Cursor, FuncCursor};
++use crate::ir::condcodes::IntCC;
++use crate::ir::immediates::{Ieee32, Ieee64, Offset32};
++use crate::ir::{
++    self, Block, DataFlowGraph, Function, Inst, InstBuilder, Layout, MemFlagsData, Opcode,
++    StackSlotData, StackSlotKind, Value, ValueDef, types,
++};
++
++/// Whether the pass is enabled at runtime (`CLIF_NO_VECTORIZE` disables it).
++pub fn enabled() -> bool {
++    #[cfg(feature = "std")]
++    {
++        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ENABLED.get_or_init(|| std::env::var_os("CLIF_NO_VECTORIZE").is_none())
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        true
++    }
++}
++
++/// Whether to trace match decisions (`CLIF_VEC_DEBUG`).
++fn debug_enabled() -> bool {
++    #[cfg(feature = "std")]
++    {
++        static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *DBG.get_or_init(|| std::env::var_os("CLIF_VEC_DEBUG").is_some())
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        false
++    }
++}
++
++macro_rules! vdbg {
++    ($($t:tt)*) => {
++        if debug_enabled() {
++            std::eprintln!("[vec] {}", format_args!($($t)*));
++        }
++    };
++}
++
++/// Whether to run the CLIF verifier after vectorizing (`CLIF_VEC_VERIFY`).
++pub fn verify_enabled() -> bool {
++    #[cfg(feature = "std")]
++    {
++        static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *VERIFY.get_or_init(|| std::env::var_os("CLIF_VEC_VERIFY").is_some())
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        false
++    }
++}
++
++/// Vectorize every canonical loop in `func`. Returns whether the CFG changed
++/// (the caller must recompute cfg/domtree when it did).
++///
++/// We iterate a snapshot of the original blocks: `apply` only *adds* blocks and
++/// keeps the scalar header/body (as the tail), so each original header is
++/// matched at most once and the freshly created vector blocks are never
++/// revisited. This matters because the inliner/unroller can duplicate the same
++/// loop many times into one function (e.g. a constant-trip outer loop unrolled
++/// 20x); vectorizing only the first copy leaves the rest scalar.
++pub fn do_vectorize(func: &mut Function) -> bool {
++    let headers: Vec<Block> = func.layout.blocks().collect();
++    let mut changed = false;
++    for h in headers {
++        if !func.layout.is_block_inserted(h) {
++            continue;
++        }
++        if let Some(plan) = match_header(func, h) {
++            apply(func, plan);
++            changed = true;
++        } else if let Some(rp) = match_reduction(func, h) {
++            apply_reduction(func, rp);
++            changed = true;
++        } else if let Some(rp) = match_reduction_rot(func, h) {
++            apply_reduction_rot(func, rp);
++            changed = true;
++        }
++    }
++    changed
++}
++
++/// Trip bound: a literal is rematerialized in the generated blocks (so it need
++/// not be defined outside the loop — the egraph may rematerialize constants in
++/// the header); a runtime value must be loop-invariant.
++#[derive(Clone, Copy)]
++enum Bound {
++    Const(i64),
++    Runtime(Value),
++}
++
++/// Element/lane kind. `per_vec` is the number of elements in a 128-bit vector.
++#[derive(Clone, Copy, PartialEq)]
++enum Lanes {
++    U8,
++    U16,
++    U32,
++    I64,
++    F32,
++    F64,
++}
++
++impl Lanes {
++    fn from_scalar(t: ir::Type) -> Option<Lanes> {
++        if t == types::I8 {
++            Some(Lanes::U8)
++        } else if t == types::I16 {
++            Some(Lanes::U16)
++        } else if t == types::I32 {
++            Some(Lanes::U32)
++        } else if t == types::I64 {
++            Some(Lanes::I64)
++        } else if t == types::F32 {
++            Some(Lanes::F32)
++        } else if t == types::F64 {
++            Some(Lanes::F64)
++        } else {
++            None
++        }
++    }
++    fn vec(self) -> ir::Type {
++        match self {
++            Lanes::U32 => types::I32X4,
++            Lanes::I64 => types::I64X2,
++            Lanes::F32 => types::F32X4,
++            Lanes::F64 => types::F64X2,
++            Lanes::U8 => types::I8X16,
++            Lanes::U16 => types::I16X8,
++        }
++    }
++    fn scalar(self) -> ir::Type {
++        match self {
++            Lanes::U32 => types::I32,
++            Lanes::I64 => types::I64,
++            Lanes::F32 => types::F32,
++            Lanes::F64 => types::F64,
++            Lanes::U8 => types::I8,
++            Lanes::U16 => types::I16,
++        }
++    }
++    fn shift(self) -> i64 {
++        match self {
++            Lanes::U8 => 0,
++            Lanes::U16 => 1,
++            Lanes::U32 | Lanes::F32 => 2,
++            Lanes::I64 | Lanes::F64 => 3,
++        }
++    }
++    fn size(self) -> u64 {
++        match self {
++            Lanes::U8 => 1,
++            Lanes::U16 => 2,
++            Lanes::U32 | Lanes::F32 => 4,
++            Lanes::I64 | Lanes::F64 => 8,
++        }
++    }
++    fn per_vec(self) -> i64 {
++        match self {
++            Lanes::U8 => 16,
++            Lanes::U16 => 8,
++            Lanes::U32 | Lanes::F32 => 4,
++            Lanes::I64 | Lanes::F64 => 2,
++        }
++    }
++}
++
++/// Second operand of the vector body: a second stream (two-source) or a
++/// broadcast constant (single-source).
++#[derive(Clone, Copy)]
++enum Rhs {
++    Mem(Value),
++    IntConst(i64),
++    FConst { bits: u64, is_f32: bool },
++    /// A loop-invariant scalar broadcast to every lane (`c[i] = a[i] OP s`).
++    Scalar(Value),
++    /// `x + x`: the egraph's form of `x * 2` for a single-source map.
++    Double,
++}
++
++struct Plan {
++    h: Block,
++    preheader: Block,
++    n: Bound,
++    lens: Vec<Value>,
++    /// Header parameters beyond the induction variable. They are loop-invariant
++    /// (cranelift threads live locals through block parameters), the body may read
++    /// them, and every edge back to the header must pass them unchanged.
++    extra: Vec<Value>,
++    base_a: Value,
++    base_c: Value,
++    init: Value,
++    lanes: Lanes,
++    /// Lane kind the loads produce. Differs from `lanes` when the body
++    /// reinterprets a buffer (`f32::to_bits`): the vector body then bitcasts
++    /// the loaded vector to the store's lane kind.
++    load_lanes: Lanes,
++    op: Opcode,
++    k: Option<i64>,
++    rhs: Rhs,
++}
++
++fn match_header(func: &Function, h: Block) -> Option<Plan> {
++    let dfg = &func.dfg;
++    let params = dfg.block_params(h);
++    if params.is_empty() || dfg.value_type(params[0]) != types::I64 {
++        vdbg!("skip {:?}: not an i64 induction variable", h);
++        return None;
++    }
++    let i = params[0];
++    let term = func.layout.last_inst(h)?;
++    let ir::InstructionData::Brif { arg: cond, blocks, .. } = dfg.insts[term] else {
++        return None;
++    };
++    let Some((cc, cx, cy)) = icmp_parts(dfg, cond) else {
++        vdbg!("skip {:?}: header brif is not a compare", h);
++        return None;
++    };
++    // Accept `i < n` (`ult i, n`) and the commuted `n > i` (`ugt n, i`): the
++    // frontend picks either orientation depending on context (a standalone
++    // dynamic loop lowers to `ugt`), and both mean "run while i < n".
++    let n_side = match cc {
++        IntCC::UnsignedLessThan if dfg.resolve_aliases(cx) == i => cy,
++        IntCC::UnsignedGreaterThan if dfg.resolve_aliases(cy) == i => cx,
++        _ => {
++            vdbg!("skip {:?}: {:?} does not test the induction variable", h, cc);
++            return None;
++        }
++    };
++    let s0 = blocks[0].block(&dfg.value_lists);
++    let s1 = blocks[1].block(&dfg.value_lists);
++    // The body must be the *true* edge of `i < n` (the loop runs while i < n).
++    // A body on the false edge means the loop runs while `i >= n`, which the
++    // vector gate would invert. The body may span several straight-line blocks
++    // (`min`/`max` split the loads from the op+store), so follow the chain from
++    // the true edge back to `h`.
++    let (chain, lens) = match body_chain_checked(func, s0, h) {
++        Some(v) => v,
++        None => return None,
++    };
++    vdbg!("h={:?} chain={:?} lens={}", h, chain, lens.len());
++    if body_chain_checked(func, s1, h).is_some() {
++        return None; // ambiguous: the false edge also returns to the header
++    }
++    let b = chain[0];
++    let last = *chain.last().unwrap();
++    // Trip bound: a literal is rematerialized in the guard, so it does not need
++    // a dominating definition (the egraph rematerializes cheap constants at use
++    // sites, which can put the constant inside the loop header — e.g. with
++    // CLIF_NO_LICM=1). A runtime bound must be loop-invariant (defined outside
++    // H/B) and of type i64. The `i+4 <= n` gate and `|dst-src| >= n*4` guard
++    // work for any runtime n; n == 0 falls through to the scalar tail.
++    let nv = dfg.resolve_aliases(n_side);
++    let n = if let Some(c) = iconst_i64(dfg, nv) {
++        // n*4 must not overflow the span computation (see the guard's n<2^62 check).
++        if c <= 0 || c >= (1i64 << 62) {
++            return None;
++        }
++        Bound::Const(c)
++    } else {
++        if nv == i || dfg.value_type(nv) != types::I64
++            || !defined_outside_chain(dfg, &func.layout, nv, h, &chain)
++        {
++            return None;
++        }
++        Bound::Runtime(nv)
++    };
++    if !header_is_pure(func, h, term) {
++        return None;
++    }
++    if !dfg.block_params(b).is_empty() {
++        return None;
++    }
++    let pb = preds(func, b);
++    if pb.len() != 1 || pb[0] != h {
++        return None;
++    }
++    let ph = preds(func, h);
++    if ph.len() != 2 || !ph.contains(&last) {
++        return None;
++    }
++    let preheader = *ph.iter().find(|x| **x != last)?;
++    let pterm = func.layout.last_inst(preheader)?;
++    let ir::InstructionData::Jump { destination, .. } = dfg.insts[pterm] else {
++        return None;
++    };
++    if destination.block(&dfg.value_lists) != h {
++        return None;
++    }
++    let pargs: Vec<_> = destination.args(&dfg.value_lists).collect();
++    if pargs.len() != params.len() {
++        return None;
++    }
++    let init = pargs[0].as_value()?;
++    let bterm = func.layout.last_inst(last)?;
++    let ir::InstructionData::Jump { destination: bnext, .. } = dfg.insts[bterm] else {
++        return None;
++    };
++    if bnext.block(&dfg.value_lists) != h {
++        return None;
++    }
++    let bargs: Vec<_> = bnext.args(&dfg.value_lists).collect();
++    if bargs.len() != params.len() {
++        return None;
++    }
++    let nextv = bargs[0].as_value()?;
++    // Every other header parameter must be carried unchanged through the loop:
++    // the preheader supplies its value, the latch forwards the parameter
++    // itself. The vector body reproduces those iterations without touching
++    // them, so it passes the preheader's value straight back to the header.
++    let mut extra: Vec<Value> = Vec::new();
++    for (param, (pa, ba)) in params[1..]
++        .iter()
++        .zip(pargs[1..].iter().zip(bargs[1..].iter()))
++    {
++        let pv = pa.as_value()?;
++        let bv = ba.as_value()?;
++        if dfg.resolve_aliases(bv) != dfg.resolve_aliases(*param)
++            || dfg.value_type(pv) != dfg.value_type(*param)
++        {
++            return None;
++        }
++        extra.push(pv);
++    }
++    let (nop, na, nb) = binary(dfg, nextv)?;
++    if nop != Opcode::Iadd
++        || !((dfg.resolve_aliases(na) == i && iconst_i64(dfg, nb) == Some(1))
++            || (dfg.resolve_aliases(nb) == i && iconst_i64(dfg, na) == Some(1)))
++    {
++        return None; // require exactly `i + 1` (reject strided / other updates)
++    }
++
++    let mut loads = Vec::new();
++    let mut stores = Vec::new();
++    for &blk in &chain {
++        for inst in func.layout.block_insts(blk) {
++            if inst == bterm {
++                continue;
++            }
++            let op = dfg.insts[inst].opcode();
++            if op.is_call() || op.other_side_effects() {
++                return None;
++            }
++            // `bitcast` shares the `LoadNoOffset` instruction format, so it
++            // reports `can_load`; it reinterprets a register, it does not
++            // access memory.
++            if op == Opcode::Bitcast {
++                continue;
++            }
++            if op.can_store() {
++                stores.push(inst);
++                continue;
++            }
++            if op.can_load() {
++                loads.push(inst);
++                continue;
++            }
++            if op.can_trap() {
++                return None; // e.g. trapnz / division: the vector body would skip it
++            }
++        }
++    }
++    if loads.is_empty() || loads.len() > 2 || stores.len() != 1 {
++        vdbg!("loads={} stores={}", loads.len(), stores.len());
++        return None;
++    }
++    // Element type comes from the loads (both must agree) and fixes the lane
++    // kind: u32 (xor/add/sub [*K]), i64 (xor/add/sub), f32 (add/sub/mul/div).
++    // The loads fix the lane width; the store fixes the lane kind. They differ
++    // when the body reinterprets a buffer (`f32::to_bits`, checksum and hash
++    // kernels), which the vector body handles with a bitcast.
++    let load_ty = dfg.value_type(dfg.first_result(loads[0]));
++    let load_lanes = Lanes::from_scalar(load_ty)?;
++    let (shift, size) = (load_lanes.shift(), load_lanes.size() as i64);
++    let mut off: Option<Value> = None;
++    let mut load_bases = Vec::new();
++    for &inst in &loads {
++        let ir::InstructionData::Load { offset, flags, .. } = dfg.insts[inst] else {
++            return None;
++        };
++        if dfg.insts[inst].opcode() != Opcode::Load {
++            return None; // reject uload8/sload8/… (narrow accesses)
++        }
++        let fl = &func.dfg.mem_flags[flags];
++        if !fl.notrap() || fl.explicit_endianness().is_some() {
++            return None; // would lose trap or byte-order semantics
++        }
++        if i32::from(offset) != 0 || dfg.value_type(dfg.first_result(inst)) != load_ty {
++            return None;
++        }
++        let addr = dfg.insts[inst].arguments(&dfg.value_lists).first().copied()?;
++        let (base, hoff) = base_and_off(dfg, addr, i, shift, size)?;
++        match off {
++            Some(prev) if dfg.resolve_aliases(prev) != dfg.resolve_aliases(hoff) => return None,
++            None => off = Some(hoff),
++            _ => {}
++        }
++        load_bases.push(base);
++    }
++    let s = stores[0];
++    let ir::InstructionData::Store { offset, flags, .. } = dfg.insts[s] else {
++        return None;
++    };
++    if dfg.insts[s].opcode() != Opcode::Store {
++        return None; // reject istore8/istore16 (narrow accesses)
++    }
++    let fl = &func.dfg.mem_flags[flags];
++    if !fl.notrap() || fl.explicit_endianness().is_some() {
++        return None;
++    }
++    if i32::from(offset) != 0 {
++        return None;
++    }
++    let sargs = dfg.insts[s].arguments(&dfg.value_lists);
++    if sargs.len() < 2 {
++        return None;
++    }
++    let elem_ty = dfg.value_type(dfg.resolve_aliases(sargs[0]));
++    let lanes = Lanes::from_scalar(elem_ty)?;
++    // A reinterpretation is only lane-for-lane when the widths agree, and the
++    // lane kinds are then exactly (u32, f32) or (i64, f64).
++    if lanes.size() != load_lanes.size() {
++        return None;
++    }
++    let bitcast_loads = lanes != load_lanes;
++    vdbg!("load size={} store size={} bitcast={}", load_lanes.size(), lanes.size(), bitcast_loads);
++    let (store_base, coff) = base_and_off(dfg, sargs[1], i, shift, size)?;
++    if dfg.resolve_aliases(coff) != dfg.resolve_aliases(off?) {
++        return None;
++    }
++
++    // Two shapes:
++    //   two sources: `combine(loadA, loadB)` [* K]   (K: u32 lanes only)
++    //   one source : `combine(loadA, const)` (commutative ops accept `const` on
++    //                either side; `-`/`/` require the load on the left).
++    let (top, tx, ty) = binary(dfg, sargs[0])?;
++    let (op, lhs, rhs, k) = if loads.len() == 2 && top == Opcode::Imul && lanes == Lanes::U32 {
++        // `(a OP b) * K` where K is a constant, or a plain two-source
++        // multiply `a * b` when neither operand is a constant.
++        let const_side = if iconst_i64(dfg, ty).is_some() {
++            Some((tx, ty))
++        } else if iconst_i64(dfg, tx).is_some() {
++            Some((ty, tx))
++        } else {
++            None
++        };
++        match const_side {
++            Some((bx, kv)) => {
++                let k = iconst_i64(dfg, kv)?;
++                let (xop, xa, xb) = binary(dfg, bx)?;
++                (xop, xa, xb, Some(k))
++            }
++            None => (Opcode::Imul, tx, ty, None),
++        }
++    } else {
++        (top, tx, ty, None)
++    };
++    let ok = match lanes {
++        Lanes::U32 => matches!(
++            op,
++            Opcode::Bxor
++                | Opcode::Band
++                | Opcode::Bor
++                | Opcode::Iadd
++                | Opcode::Isub
++                | Opcode::Imul
++                | Opcode::Ishl
++                | Opcode::Ushr
++                | Opcode::Sshr
++        ),
++        Lanes::I64 => matches!(
++            op,
++            Opcode::Bxor
++                | Opcode::Band
++                | Opcode::Bor
++                | Opcode::Iadd
++                | Opcode::Isub
++                | Opcode::Ishl
++                | Opcode::Ushr
++        ),
++        // u8: exact arith + unsigned min/max (pminub/pmaxub are SSE2; signed
++        // byte min/max need SSE4.1, so smin/smax on I8 stay out).
++        Lanes::U8 => matches!(
++            op,
++            Opcode::Bxor
++                | Opcode::Band
++                | Opcode::Bor
++                | Opcode::Iadd
++                | Opcode::Isub
++                | Opcode::Umin
++                | Opcode::Umax
++        ),
++        // u16: exact arith + signed min/max (pminsw/pmaxsw are SSE2; unsigned
++        // word min/max need SSE4.1, so umin/umax on I16 stay out).
++        Lanes::U16 => matches!(
++            op,
++            Opcode::Bxor
++                | Opcode::Band
++                | Opcode::Bor
++                | Opcode::Iadd
++                | Opcode::Isub
++                | Opcode::Smin
++                | Opcode::Smax
++        ),
++        Lanes::F32 | Lanes::F64 => {
++            matches!(op, Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Fdiv)
++        }
++    };
++    if !ok {
++        return None;
++    }
++
++    // `c[i] = a[i].to_bits() ^ b[i].to_bits()`: the op reads the bitcast of a
++    // load, so look through one bitcast of the load's own type.
++    let peel = |v: Value| -> Value {
++        let v = dfg.resolve_aliases(v);
++        if !bitcast_loads {
++            return v;
++        }
++        if let ir::ValueDef::Result(inst, 0) = dfg.value_def(v) {
++            if let ir::InstructionData::LoadNoOffset {
++                opcode: Opcode::Bitcast,
++                arg,
++                ..
++            } = dfg.insts[inst]
++            {
++                let a = dfg.resolve_aliases(arg);
++                if dfg.value_type(a) == load_ty {
++                    return a;
++                }
++            }
++        }
++        v
++    };
++    let (base_a, rhs_val) = if loads.len() == 2 {
++        let (la, lb) = (peel(lhs), peel(rhs));
++        let r0 = dfg.resolve_aliases(dfg.first_result(loads[0]));
++        let r1 = dfg.resolve_aliases(dfg.first_result(loads[1]));
++        // Keep operand order so `sub` (non-commutative) stays `lhs - rhs`.
++        let (base_lhs, base_rhs) = if la == r0 && lb == r1 {
++            (load_bases[0], load_bases[1])
++        } else if la == r1 && lb == r0 {
++            (load_bases[1], load_bases[0])
++        } else {
++            return None;
++        };
++        (base_lhs, Rhs::Mem(base_rhs))
++    } else {
++        let r0 = dfg.resolve_aliases(dfg.first_result(loads[0]));
++        let (load_on_left, c) = if peel(lhs) == r0 {
++            (true, rhs)
++        } else if peel(rhs) == r0 {
++            (false, lhs)
++        } else {
++            return None;
++        };
++        if !load_on_left && !is_commutative(op) {
++            return None; // reject `K - a` / `K / a`
++        }
++        let cval = if peel(lhs) == r0 && peel(rhs) == r0 {
++            if op != Opcode::Iadd {
++                return None;
++            }
++            Rhs::Double
++        } else if let Some(ci) = iconst_i64(dfg, c) {
++            Rhs::IntConst(ci)
++        } else if let Some((bits, is_f32)) = fconst_bits(dfg, c) {
++            Rhs::FConst { bits, is_f32 }
++        } else if dfg.value_type(c) == elem_ty
++            && defined_outside_chain(dfg, &func.layout, c, h, &chain)
++        {
++            Rhs::Scalar(c) // loop-invariant scalar broadcast
++        } else {
++            return None;
++        };
++        match (&cval, lanes) {
++            (Rhs::IntConst(_), Lanes::U32 | Lanes::I64 | Lanes::U8 | Lanes::U16) => {}
++            (Rhs::FConst { is_f32, .. }, Lanes::F32) if *is_f32 => {}
++            (Rhs::FConst { is_f32, .. }, Lanes::F64) if !*is_f32 => {}
++            (Rhs::Scalar(_), _) => {} // already checked == elem_ty
++            (Rhs::Double, Lanes::U32 | Lanes::I64 | Lanes::U8 | Lanes::U16) => {}
++            _ => return None,
++        }
++        (load_bases[0], cval)
++    };
++
++    // Constant shifts only, with the amount in range (avoids masking differences
++    // between scalar and packed shift semantics).
++    if matches!(op, Opcode::Ishl | Opcode::Ushr | Opcode::Sshr) {
++        let width = match lanes {
++            Lanes::U32 => 32,
++            Lanes::I64 => 64,
++            _ => return None,
++        };
++        match rhs_val {
++            Rhs::IntConst(c) if c >= 0 && c < width => {}
++            // Uniform runtime amount: a loop-invariant scalar splatted to all
++            // lanes; the x64 lowering masks it like the scalar path.
++            Rhs::Scalar(_) => {}
++            _ => return None,
++        }
++    }
++    // Bounds-check lengths must be loop-invariant (a constant may be
++    // rematerialized inside the loop by the egraph).
++    let mut lens_v: Vec<Value> = Vec::new();
++    for &l in &lens {
++        let lv = dfg.resolve_aliases(l);
++        if dfg.value_type(lv) != types::I64 {
++            return None;
++        }
++        if iconst_i64(dfg, lv).is_none() && !defined_outside_chain(dfg, &func.layout, lv, h, &chain) {
++            return None;
++        }
++        if !lens_v.contains(&lv) {
++            lens_v.push(lv);
++        }
++    }
++    for &base in &[base_a, store_base] {
++        if !defined_outside_chain(dfg, &func.layout, base, h, &chain) {
++            return None;
++        }
++    }
++    if let Rhs::Mem(bb) = rhs_val {
++        if !defined_outside_chain(dfg, &func.layout, bb, h, &chain) {
++            return None;
++        }
++    }
++
++    vdbg!("MATCHED h={:?}", h);
++    Some(Plan {
++        h,
++        preheader,
++        n,
++        lens: lens_v,
++        extra,
++        base_a: dfg.resolve_aliases(base_a),
++        base_c: dfg.resolve_aliases(store_base),
++        init,
++        lanes,
++        load_lanes,
++        op,
++        k,
++        rhs: rhs_val,
++    })
++}
++
++struct RPlan {
++    h: Block,
++    preheader: Block,
++    n: Bound,
++    base: Value,
++    start: Value,
++    init: Value,
++    lanes: Lanes,
++    op: Opcode,
++}
++
++/// True if any instruction result defined inside `region` (other than those in
++/// `allowed`) is read in a block outside `region` — as a regular operand or a
++/// successor block argument. The vector-only reduction path does not define such
++/// values, so a read of one outside the loop would be undefined SSA.
++fn loop_value_escapes(func: &Function, region: &[Block], allowed: &[Value]) -> bool {
++    let dfg = &func.dfg;
++    let mut defs: Vec<Value> = Vec::new();
++    for &blk in region {
++        for inst in func.layout.block_insts(blk) {
++            for &r in dfg.inst_results(inst) {
++                let r = dfg.resolve_aliases(r);
++                if !allowed.contains(&r) {
++                    defs.push(r);
++                }
++            }
++        }
++    }
++    if defs.is_empty() {
++        return false;
++    }
++    for blk in func.layout.blocks() {
++        if region.contains(&blk) {
++            continue;
++        }
++        for inst in func.layout.block_insts(blk) {
++            for v in dfg.inst_values(inst) {
++                if defs.contains(&dfg.resolve_aliases(v)) {
++                    vdbg!("reduction: loop value {:?} escapes the loop", v);
++                    return true;
++                }
++            }
++        }
++    }
++    false
++}
++
++/// Matches `acc = init; for i in 0..n { acc = acc + a[i] }` for integer lanes
++/// (u32/i64). Float sums are excluded: the vector order would change rounding.
++fn match_reduction(func: &Function, h: Block) -> Option<RPlan> {
++    let dfg = &func.dfg;
++    let hparams = dfg.block_params(h);
++    if hparams.len() != 2 {
++        return None;
++    }
++    let i = hparams[0];
++    let acc = hparams[1];
++    if dfg.value_type(i) != types::I64 {
++        return None;
++    }
++    let elem_ty = dfg.value_type(acc);
++    let lanes = Lanes::from_scalar(elem_ty)?;
++    if !matches!(lanes, Lanes::U32 | Lanes::I64) {
++        return None;
++    }
++    let (shift, size) = (lanes.shift(), lanes.size() as i64);
++
++    let hterm = func.layout.last_inst(h)?;
++    if !header_is_pure(func, h, hterm) {
++        return None;
++    }
++    let ir::InstructionData::Brif { arg, blocks, .. } = dfg.insts[hterm] else {
++        return None;
++    };
++    let cond = arg;
++    let s0 = blocks[0].block(&dfg.value_lists);
++    let s1 = blocks[1].block(&dfg.value_lists);
++    if s0 == s1 {
++        return None;
++    }
++    // The body may be split by bounds checks (`for i in 0..n { acc ^= v[i] }`):
++    // follow the chain from the true edge back to the header, as the map path
++    // does, and treat its last block as the latch.
++    let (chain, lens) = body_chain_checked(func, s0, h)?;
++    // A reduction whose body is split by bounds checks reads `v[i]` under
++    // `i < v.len()`, but the vector prefix is bounded by the trip count `n` and
++    // could read past `v.len()` when `n > len`. Until the bound is capped at
++    // `min(n, len..)`, keep such reductions scalar rather than risk an
++    // out-of-bounds vector load.
++    if !lens.is_empty() {
++        return None;
++    }
++    let b = *chain.last()?;
++    let (cc, cx, cy) = icmp_parts(dfg, cond)?;
++    let n_side = match cc {
++        IntCC::UnsignedLessThan if dfg.resolve_aliases(cx) == i => cy,
++        IntCC::UnsignedGreaterThan if dfg.resolve_aliases(cy) == i => cx,
++        // `iter()`/`fold` loops test `i != end`. The vector loop's `nxt <= n`
++        // guard keeps it from overrunning, and the remainder loop keeps the
++        // original test, so the exit state is unchanged.
++        IntCC::NotEqual if dfg.resolve_aliases(cx) == i => cy,
++        _ => return None,
++    };
++    if dfg.value_type(n_side) != types::I64 {
++        return None;
++    }
++
++    // The chain walk already proved every block has one predecessor and no
++    // params; the latch is the block that closes on the header.
++    if !dfg.block_params(b).is_empty() || preds(func, b).len() != 1 {
++        return None;
++    }
++    if body_chain_checked(func, s1, h).is_some() {
++        return None; // ambiguous: the false edge also closes on the header
++    }
++    let ph = preds(func, h);
++    if ph.len() != 2 || !ph.contains(&b) {
++        return None;
++    }
++    let preheader = *ph.iter().find(|x| **x != b)?;
++
++    let pterm = func.layout.last_inst(preheader)?;
++    let ir::InstructionData::Jump { destination, .. } = dfg.insts[pterm] else {
++        return None;
++    };
++    if destination.block(&dfg.value_lists) != h {
++        return None;
++    }
++    let pargs: Vec<_> = destination.args(&dfg.value_lists).collect();
++    if pargs.len() != 2 {
++        return None;
++    }
++    let start = pargs[0].as_value()?;
++    let init = pargs[1].as_value()?;
++
++    let bterm = func.layout.last_inst(b)?;
++    let ir::InstructionData::Jump { destination: bnext, .. } = dfg.insts[bterm] else {
++        return None;
++    };
++    if bnext.block(&dfg.value_lists) != h {
++        return None;
++    }
++    let bargs: Vec<_> = bnext.args(&dfg.value_lists).collect();
++    if bargs.len() != 2 {
++        return None;
++    }
++    let i2 = bargs[0].as_value()?;
++    let acc2 = bargs[1].as_value()?;
++    let (nop, na, nb) = binary(dfg, i2)?;
++    if nop != Opcode::Iadd
++        || !((dfg.resolve_aliases(na) == i && iconst_i64(dfg, nb) == Some(1))
++            || (dfg.resolve_aliases(nb) == i && iconst_i64(dfg, na) == Some(1)))
++    {
++        return None;
++    }
++    let (aop, ax, ay) = binary(dfg, acc2)?;
++    // Integer reductions only: `iadd` and the bitwise ops are associative and
++    // exact, so lane-wise accumulation plus a horizontal fold gives the same
++    // value the scalar chain would. `band` is excluded because its identity is
++    // all-ones while the vector accumulator starts at zero.
++    if !matches!(aop, Opcode::Iadd | Opcode::Bxor | Opcode::Bor) {
++        return None;
++    }
++
++    let mut loads = Vec::new();
++    for blk in chain.iter().copied() {
++        for inst in func.layout.block_insts(blk) {
++            if inst == bterm {
++                continue;
++            }
++            let op = dfg.insts[inst].opcode();
++            if op.is_call() || op.other_side_effects() || op.can_store() {
++                return None;
++            }
++            if op.can_load() {
++                loads.push(inst);
++                continue;
++            }
++            if op.can_trap() {
++                return None;
++            }
++        }
++    }
++    if loads.len() != 1 {
++        return None;
++    }
++    let l = loads[0];
++    let ir::InstructionData::Load { offset, flags, .. } = dfg.insts[l] else {
++        return None;
++    };
++    if dfg.insts[l].opcode() != Opcode::Load {
++        return None;
++    }
++    let fl = &func.dfg.mem_flags[flags];
++    if !fl.notrap() || fl.explicit_endianness().is_some() {
++        return None;
++    }
++    if i32::from(offset) != 0 || dfg.value_type(dfg.first_result(l)) != elem_ty {
++        return None;
++    }
++    let lres = dfg.resolve_aliases(dfg.first_result(l));
++    let accr = dfg.resolve_aliases(acc);
++    let (oa, ob) = (dfg.resolve_aliases(ax), dfg.resolve_aliases(ay));
++    if !((oa == accr && ob == lres) || (oa == lres && ob == accr)) {
++        return None;
++    }
++
++    let addr = dfg.insts[l].arguments(&dfg.value_lists).first().copied()?;
++    let (base, _hoff) = base_and_off(dfg, addr, i, shift, size)?;
++    if !defined_outside(dfg, &func.layout, base, h, b)
++        || !defined_outside(dfg, &func.layout, n_side, h, b)
++    {
++        return None;
++    }
++
++    // `acc` and the load result must be used only by `acc2`, and `acc2` only as
++    // the back-edge argument, so the vector body reproduces exactly this update.
++    let acc2r = dfg.resolve_aliases(acc2);
++    let (mut acc_uses, mut l_uses, mut acc2_uses) = (0, 0, 0);
++    for blk in chain.iter().copied() {
++        for inst in func.layout.block_insts(blk) {
++            if inst == bterm {
++                continue;
++            }
++            for &a in dfg.insts[inst].arguments(&dfg.value_lists) {
++                let r = dfg.resolve_aliases(a);
++                if r == accr {
++                    acc_uses += 1;
++                }
++                if r == lres {
++                    l_uses += 1;
++                }
++                if r == acc2r {
++                    acc2_uses += 1;
++                }
++            }
++        }
++    }
++    if acc_uses != 1 || l_uses != 1 || acc2_uses != 0 {
++        return None;
++    }
++    // The vector path re-enters `h` with (i, total) only; body results (`i2`,
++    // `acc2`, the load, ...) are undefined outside the loop on that path, so
++    // reject if any is read outside `{h} ∪ chain`.
++    let mut loop_region: Vec<Block> = Vec::with_capacity(chain.len() + 1);
++    loop_region.push(h);
++    loop_region.extend(chain.iter().copied());
++    if loop_value_escapes(func, &loop_region, &[]) {
++        return None;
++    }
++
++    let n = match iconst_i64(dfg, n_side) {
++        Some(c) if c > 0 && (c as u64) < u64::MAX / lanes.size() => Bound::Const(c),
++        Some(_) => return None,
++        None => Bound::Runtime(n_side),
++    };
++
++    Some(RPlan { h, preheader, n, base: dfg.resolve_aliases(base), start, init, lanes, op: aop })
++}
++
++/// Emit the reduction's combining operation on two same-typed values.
++fn emit_reduce(cur: &mut FuncCursor<'_>, op: Opcode, a: Value, b: Value) -> Value {
++    match op {
++        Opcode::Bxor => cur.ins().bxor(a, b),
++        Opcode::Bor => cur.ins().bor(a, b),
++        _ => cur.ins().iadd(a, b),
++    }
++}
++
++fn apply_reduction(func: &mut Function, p: RPlan) {
++    let h = p.h;
++    let vh = func.dfg.make_block();
++    let vb = func.dfg.make_block();
++    let red = func.dfg.make_block();
++    func.layout.append_block(vh);
++    func.layout.append_block(vb);
++    func.layout.append_block(red);
++    let vt = p.lanes.vec();
++    let vh_i = func.dfg.append_block_param(vh, types::I64);
++    let vh_a = func.dfg.append_block_param(vh, vt);
++    let vb_i = func.dfg.append_block_param(vb, types::I64);
++    let vb_a = func.dfg.append_block_param(vb, vt);
++    let red_i = func.dfg.append_block_param(red, types::I64);
++    let red_a = func.dfg.append_block_param(red, vt);
++
++    let pterm = func.layout.last_inst(p.preheader).unwrap();
++    func.layout.remove_inst(pterm);
++    {
++        let mut cur = FuncCursor::new(func).at_bottom(p.preheader);
++        let zero = cur.ins().iconst(p.lanes.scalar(), 0);
++        let zv = cur.ins().splat(vt, zero);
++        cur.ins().jump(vh, &[p.start.into(), zv.into()]);
++    }
++    {
++        let mut cur = FuncCursor::new(func).at_bottom(vh);
++        let step = cur.ins().iconst(types::I64, p.lanes.per_vec());
++        let nxt = cur.ins().iadd(vh_i, step);
++        let n = match p.n {
++            Bound::Const(c) => cur.ins().iconst(types::I64, c),
++            Bound::Runtime(v) => v,
++        };
++        let no_wrap = cur.ins().icmp(IntCC::UnsignedGreaterThan, nxt, vh_i);
++        let fits = cur.ins().icmp(IntCC::UnsignedLessThanOrEqual, nxt, n);
++        let cond = cur.ins().band(no_wrap, fits);
++        cur.ins().brif(cond, vb, &[vh_i.into(), vh_a.into()], red, &[vh_i.into(), vh_a.into()]);
++    }
++    {
++        let mut cur = FuncCursor::new(func).at_bottom(vb);
++        let shift = cur.ins().iconst(types::I64, p.lanes.shift());
++        let off = cur.ins().ishl(vb_i, shift);
++        let flags = MemFlagsData::new().with_notrap();
++        let addr = cur.ins().iadd(p.base, off);
++        let v = cur.ins().load(vt, flags, addr, Offset32::new(0));
++        let acc2 = emit_reduce(&mut cur, p.op, vb_a, v);
++        let step = cur.ins().iconst(types::I64, p.lanes.per_vec());
++        let nxt = cur.ins().iadd(vb_i, step);
++        cur.ins().jump(vh, &[nxt.into(), acc2.into()]);
++    }
++    {
++        let slot =
++            func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
++        let mut cur = FuncCursor::new(func).at_bottom(red);
++        let flags = MemFlagsData::new().with_notrap();
++        let addr = cur.ins().stack_addr(types::I64, slot, 0);
++        cur.ins().store(flags, red_a, addr, Offset32::new(0));
++        let scalar = p.lanes.scalar();
++        let size = p.lanes.size() as i32;
++        let mut sum = cur.ins().load(scalar, flags, addr, Offset32::new(0));
++        for k in 1..p.lanes.per_vec() as i32 {
++            let v = cur.ins().load(scalar, flags, addr, Offset32::new(k * size));
++            sum = emit_reduce(&mut cur, p.op, sum, v);
++        }
++        // The vector accumulator started at the operation's identity (0), so
++        // fold `init` in once here: `n < per_vec` (no vector iterations) then
++        // yields exactly `init`, and the combine must use the same op as the
++        // reduction (xor/or with a non-zero `init` differ from `+`).
++        let total = emit_reduce(&mut cur, p.op, p.init, sum);
++        cur.ins().jump(h, &[red_i.into(), total.into()]);
++    }
++}
++
++/// A reduction lowered as a *bottom-tested* (rotated) loop, which is the shape
++/// `Iterator::fold`/`sum` reach the backend in:
++///
++/// ```text
++/// h(i, acc): <addr = base + i*size; load> ; jump b
++/// b:         i2 = i + 1
++///            acc2 = acc OP load
++///            brif (i2 == n), exit(acc2), h(i2, acc2)
++/// ```
++///
++/// Unlike [`match_reduction`] the header is not the test block, so the vector
++/// prefix cannot reuse it as the scalar tail's entry point: it runs `per_vec`
++/// lanes at a time, then either jumps `h` with the remaining tail (`i < n`) or
++/// the exit block directly. The original loop is left untouched.
++struct RPlanRot {
++    h: Block,
++    preheader: Block,
++    exit: Block,
++    n: Bound,
++    base: Value,
++    start: Value,
++    init: Value,
++    lanes: Lanes,
++    op: Opcode,
++}
++
++fn match_reduction_rot(func: &Function, h: Block) -> Option<RPlanRot> {
++    let dfg = &func.dfg;
++    let hparams = dfg.block_params(h);
++    if hparams.len() != 2 {
++        return None;
++    }
++    let i = hparams[0];
++    let acc = hparams[1];
++    if dfg.value_type(i) != types::I64 {
++        return None;
++    }
++    let elem_ty = dfg.value_type(acc);
++    let lanes = Lanes::from_scalar(elem_ty)?;
++    if !matches!(lanes, Lanes::U32 | Lanes::I64) {
++        return None;
++    }
++    let (shift, size) = (lanes.shift(), lanes.size() as i64);
++
++    // h must fall straight through to its latch.
++    let hterm = func.layout.last_inst(h)?;
++    let ir::InstructionData::Jump { destination: hd, .. } = dfg.insts[hterm] else {
++        vdbg!("rot {:?}: header terminator is not a jump", h);
++        return None;
++    };
++    let b = hd.block(&dfg.value_lists);
++    if b == h || hd.args(&dfg.value_lists).count() != 0 {
++        vdbg!("rot {:?}: header jump has args or self-target", h);
++        return None;
++    }
++    if !dfg.block_params(b).is_empty() || preds(func, b) != [h] {
++        vdbg!("rot {:?}: latch {:?} has params or extra preds {:?}", h, b, preds(func, b));
++        return None;
++    }
++    // Latch: `brif (i2 == n), exit(acc2), h(i2, acc2)` (or the mirrored form).
++    let bterm = func.layout.last_inst(b)?;
++    let ir::InstructionData::Brif { arg: cond, blocks, .. } = dfg.insts[bterm] else {
++        vdbg!("rot {:?}: latch terminator is not a brif", h);
++        return None;
++    };
++    let b0 = blocks[0].block(&dfg.value_lists);
++    let b1 = blocks[1].block(&dfg.value_lists);
++    let (back, exit, back_is_true) = if b1 == h {
++        (1usize, b0, false)
++    } else if b0 == h {
++        (0usize, b1, true)
++    } else {
++        return None;
++    };
++    let (cc, cx, cy) = icmp_parts(dfg, cond)?;
++    // The loop runs while `i2 != n`: exit on `eq` (false-edge back edge) or
++    // continue on `ne` (true-edge back edge). `<`/`>=` on `i2` would process a
++    // different range, so they are rejected.
++    match (cc, back_is_true) {
++        (IntCC::Equal, false) | (IntCC::NotEqual, true) => {}
++        _ => {
++            vdbg!("rot {:?}: condition {:?} back_is_true={}", h, cc, back_is_true);
++            return None;
++        }
++    }
++    let back_args: Vec<_> = blocks[back].args(&dfg.value_lists).collect();
++    if back_args.len() != 2 {
++        return None;
++    }
++    let i2 = back_args[0].as_value()?;
++    let acc2 = back_args[1].as_value()?;
++    let i2r = dfg.resolve_aliases(i2);
++    let n_side = if dfg.resolve_aliases(cx) == i2r {
++        cy
++    } else if dfg.resolve_aliases(cy) == i2r {
++        cx
++    } else {
++        return None;
++    };
++    if dfg.value_type(n_side) != types::I64 {
++        return None;
++    }
++    // `i2 = i + 1`
++    let (nop, na, nb) = binary(dfg, i2)?;
++    if nop != Opcode::Iadd
++        || !((dfg.resolve_aliases(na) == i && iconst_i64(dfg, nb) == Some(1))
++            || (dfg.resolve_aliases(nb) == i && iconst_i64(dfg, na) == Some(1)))
++    {
++        return None;
++    }
++    // `acc2 = acc OP load`
++    let (aop, ax, ay) = binary(dfg, acc2)?;
++    if !matches!(aop, Opcode::Iadd | Opcode::Bxor | Opcode::Bor) {
++        return None;
++    }
++    // The exit arm carries exactly the accumulator, and the exit block takes
++    // exactly that one parameter.
++    let exit_args: Vec<_> = blocks[1 - back].args(&dfg.value_lists).collect();
++    if exit_args.len() != 1 || dfg.block_params(exit).len() != 1 {
++        return None;
++    }
++    if dfg.resolve_aliases(exit_args[0].as_value()?) != dfg.resolve_aliases(acc2) {
++        return None;
++    }
++    // Scan h and b: exactly one load (the reduction operand), no side effects.
++    let mut loads = Vec::new();
++    for blk in [h, b] {
++        for inst in func.layout.block_insts(blk) {
++            if inst == bterm {
++                continue;
++            }
++            let op = dfg.insts[inst].opcode();
++            if op.is_call() || op.other_side_effects() || op.can_store() {
++                return None;
++            }
++            if op.can_load() {
++                loads.push(inst);
++                continue;
++            }
++            if op.can_trap() {
++                return None;
++            }
++        }
++    }
++    if loads.len() != 1 {
++        return None;
++    }
++    let l = loads[0];
++    let ir::InstructionData::Load { offset, flags, .. } = dfg.insts[l] else {
++        return None;
++    };
++    if dfg.insts[l].opcode() != Opcode::Load {
++        return None;
++    }
++    let fl = &func.dfg.mem_flags[flags];
++    if !fl.notrap() || fl.explicit_endianness().is_some() {
++        return None;
++    }
++    if i32::from(offset) != 0 || dfg.value_type(dfg.first_result(l)) != elem_ty {
++        return None;
++    }
++    let lres = dfg.resolve_aliases(dfg.first_result(l));
++    let accr = dfg.resolve_aliases(acc);
++    let (oa, ob) = (dfg.resolve_aliases(ax), dfg.resolve_aliases(ay));
++    if !((oa == accr && ob == lres) || (oa == lres && ob == accr)) {
++        return None;
++    }
++    let addr = dfg.insts[l].arguments(&dfg.value_lists).first().copied()?;
++    let (base, _hoff) = base_and_off(dfg, addr, i, shift, size)?;
++    if !defined_outside(dfg, &func.layout, base, h, b)
++        || !defined_outside(dfg, &func.layout, n_side, h, b)
++    {
++        return None;
++    }
++    // `acc` and the load result are used only by `acc2`; `acc2` is used only by
++    // the two branch arguments.
++    let acc2r = dfg.resolve_aliases(acc2);
++    let (mut acc_uses, mut l_uses, mut acc2_uses) = (0, 0, 0);
++    for blk in [h, b] {
++        for inst in func.layout.block_insts(blk) {
++            if inst == bterm {
++                continue;
++            }
++            for &a in dfg.insts[inst].arguments(&dfg.value_lists) {
++                let r = dfg.resolve_aliases(a);
++                if r == accr {
++                    acc_uses += 1;
++                }
++                if r == lres {
++                    l_uses += 1;
++                }
++                if r == acc2r {
++                    acc2_uses += 1;
++                }
++            }
++        }
++    }
++    if acc_uses != 1 || l_uses != 1 || acc2_uses != 0 {
++        vdbg!("rot {:?}: uses acc={} load={} acc2={}", h, acc_uses, l_uses, acc2_uses);
++        return None;
++    }
++    // No loop-defined value may be read outside the loop — not even `acc2`.
++    // The latch's exit argument is already inside the region, so forwarding
++    // `acc2` from the latch to the exit parameter stays legal; only a direct
++    // read of `acc2` (or any other body result) outside `{h, b}` is undefined
++    // on the vector-only path.
++    if loop_value_escapes(func, &[h, b], &[]) {
++        return None;
++    }
++    // Preheader and its entry values.
++    let ph = preds(func, h);
++    if ph.len() != 2 || !ph.contains(&b) {
++        return None;
++    }
++    let preheader = *ph.iter().find(|x| **x != b)?;
++    let pterm = func.layout.last_inst(preheader)?;
++    let ir::InstructionData::Jump { destination, .. } = dfg.insts[pterm] else {
++        return None;
++    };
++    if destination.block(&dfg.value_lists) != h {
++        return None;
++    }
++    let pargs: Vec<_> = destination.args(&dfg.value_lists).collect();
++    if pargs.len() != 2 {
++        return None;
++    }
++    let start = pargs[0].as_value()?;
++    let init = pargs[1].as_value()?;
++
++    let n = match iconst_i64(dfg, n_side) {
++        Some(c) if c >= 0 && (c as u64) < u64::MAX / lanes.size() => Bound::Const(c),
++        Some(_) => return None,
++        None => Bound::Runtime(n_side),
++    };
++    vdbg!("rot MATCH {:?} latch={:?} exit={:?} op={:?}", h, b, exit, aop);
++    Some(RPlanRot {
++        h,
++        preheader,
++        exit,
++        n,
++        base: dfg.resolve_aliases(base),
++        start,
++        init,
++        lanes,
++        op: aop,
++    })
++}
++
++fn apply_reduction_rot(func: &mut Function, p: RPlanRot) {
++    let h = p.h;
++    let vh = func.dfg.make_block();
++    let vb = func.dfg.make_block();
++    let red = func.dfg.make_block();
++    func.layout.append_block(vh);
++    func.layout.append_block(vb);
++    func.layout.append_block(red);
++    let vt = p.lanes.vec();
++    let vh_i = func.dfg.append_block_param(vh, types::I64);
++    let vh_a = func.dfg.append_block_param(vh, vt);
++    let vb_i = func.dfg.append_block_param(vb, types::I64);
++    let vb_a = func.dfg.append_block_param(vb, vt);
++    let red_i = func.dfg.append_block_param(red, types::I64);
++    let red_a = func.dfg.append_block_param(red, vt);
++
++    let pterm = func.layout.last_inst(p.preheader).unwrap();
++    func.layout.remove_inst(pterm);
++    {
++        let mut cur = FuncCursor::new(func).at_bottom(p.preheader);
++        let zero = cur.ins().iconst(p.lanes.scalar(), 0);
++        let zv = cur.ins().splat(vt, zero);
++        let n = match p.n {
++            Bound::Const(c) => cur.ins().iconst(types::I64, c),
++            Bound::Runtime(v) => v,
++        };
++        // A bottom-tested loop runs its body even when `start >= n` (a
++        // "negative" start that wraps to a huge unsigned value, or an
++        // already-past-the-end start). The vector path would skip that
++        // iteration, so route any such start to the original scalar header,
++        // which reproduces the loop exactly.
++        let mut skip = cur.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, p.start, n);
++        if let Bound::Runtime(v) = p.n {
++            // A runtime bound near `u64::MAX` would also wrap the vector
++            // increment, so take the scalar path there too.
++            let lim = (u64::MAX - p.lanes.per_vec() as u64) as i64;
++            let limv = cur.ins().iconst(types::I64, lim);
++            let big = cur.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, v, limv);
++            skip = cur.ins().bor(skip, big);
++        }
++        cur.ins().brif(
++            skip,
++            h,
++            &[p.start.into(), p.init.into()],
++            vh,
++            &[p.start.into(), zv.into()],
++        );
++    }
++    {
++        let mut cur = FuncCursor::new(func).at_bottom(vh);
++        let step = cur.ins().iconst(types::I64, p.lanes.per_vec());
++        let nxt = cur.ins().iadd(vh_i, step);
++        let n = match p.n {
++            Bound::Const(c) => cur.ins().iconst(types::I64, c),
++            Bound::Runtime(v) => v,
++        };
++        let fits = cur.ins().icmp(IntCC::UnsignedLessThanOrEqual, nxt, n);
++        cur.ins().brif(
++            fits,
++            vb,
++            &[vh_i.into(), vh_a.into()],
++            red,
++            &[vh_i.into(), vh_a.into()],
++        );
++    }
++    {
++        let mut cur = FuncCursor::new(func).at_bottom(vb);
++        let shift = cur.ins().iconst(types::I64, p.lanes.shift());
++        let off = cur.ins().ishl(vb_i, shift);
++        let flags = MemFlagsData::new().with_notrap();
++        let addr = cur.ins().iadd(p.base, off);
++        let v = cur.ins().load(vt, flags, addr, Offset32::new(0));
++        let acc2 = emit_reduce(&mut cur, p.op, vb_a, v);
++        let step = cur.ins().iconst(types::I64, p.lanes.per_vec());
++        let nxt = cur.ins().iadd(vb_i, step);
++        cur.ins().jump(vh, &[nxt.into(), acc2.into()]);
++    }
++    {
++        let slot =
++            func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
++        let mut cur = FuncCursor::new(func).at_bottom(red);
++        let flags = MemFlagsData::new().with_notrap();
++        let addr = cur.ins().stack_addr(types::I64, slot, 0);
++        cur.ins().store(flags, red_a, addr, Offset32::new(0));
++        let scalar = p.lanes.scalar();
++        let size = p.lanes.size() as i32;
++        let mut sum = cur.ins().load(scalar, flags, addr, Offset32::new(0));
++        for k in 1..p.lanes.per_vec() as i32 {
++            let v = cur.ins().load(scalar, flags, addr, Offset32::new(k * size));
++            sum = emit_reduce(&mut cur, p.op, sum, v);
++        }
++        let total = emit_reduce(&mut cur, p.op, p.init, sum);
++        // Only the unconsumed tail continues the scalar loop; a fully consumed
++        // trip count exits directly (the loop is do-while, so it must not be
++        // re-entered with `i == n`).
++        let n = match p.n {
++            Bound::Const(c) => cur.ins().iconst(types::I64, c),
++            Bound::Runtime(v) => v,
++        };
++        let more = cur.ins().icmp(IntCC::UnsignedLessThan, red_i, n);
++        cur.ins().brif(
++            more,
++            h,
++            &[red_i.into(), total.into()],
++            p.exit,
++            &[total.into()],
++        );
++    }
++}
++
++/// Arguments for an edge back to the header: the induction variable, then the
++/// invariant parameters it must forward unchanged.
++fn header_args(p: &Plan, i: Value) -> Vec<ir::BlockArg> {
++    let mut args: Vec<ir::BlockArg> = Vec::with_capacity(1 + p.extra.len());
++    args.push(i.into());
++    args.extend(p.extra.iter().map(|&e| ir::BlockArg::Value(e)));
++    args
++}
++
++fn apply(func: &mut Function, p: Plan) {
++    let h = p.h;
++    let g = func.dfg.make_block();
++    let vh = func.dfg.make_block();
++    let vb = func.dfg.make_block();
++    func.layout.append_block(g);
++    func.layout.append_block(vh);
++    func.layout.append_block(vb);
++    let vh_i = func.dfg.append_block_param(vh, types::I64);
++    let vb_i = func.dfg.append_block_param(vb, types::I64);
++    let mut vbound: Option<Value> = None;
++    let mut vother: Option<Value> = None;
++    let vt = p.lanes.vec();
++    let is_shift = matches!(p.op, Opcode::Ishl | Opcode::Ushr | Opcode::Sshr);
++
++    let pterm = func.layout.last_inst(p.preheader).unwrap();
++    func.layout.remove_inst(pterm);
++    {
++        let mut cur = FuncCursor::new(func).at_bottom(p.preheader);
++        cur.ins().jump(g, &[]);
++    }
++
++    // An in-place update (`dst` base == a source base) touches the same address
++    // for each index, so it needs no overlap guard.
++    let pc_res = p.base_c;
++    let mut srcs: Vec<Value> = Vec::new();
++    if p.base_a != pc_res {
++        srcs.push(p.base_a);
++    }
++    if let Rhs::Mem(bb) = p.rhs {
++        if func.dfg.resolve_aliases(bb) != pc_res {
++            srcs.push(bb);
++        }
++    }
++    let lens_vals: Vec<(Value, Option<i64>)> = p
++        .lens
++        .iter()
++        .map(|&l| {
++            let lv = func.dfg.resolve_aliases(l);
++            (lv, iconst_i64(&func.dfg, lv))
++        })
++        .collect();
++    {
++        let mut cur = FuncCursor::new(func).at_bottom(g);
++        // Broadcast a constant/scalar operand once here, not once per chunk.
++        vother = match p.rhs {
++            Rhs::IntConst(c) if !is_shift => {
++                let kc = cur.ins().iconst(p.lanes.scalar(), c);
++                Some(cur.ins().splat(vt, kc))
++            }
++            Rhs::FConst { bits, is_f32 } if !is_shift => {
++                let fc = if is_f32 {
++                    cur.ins().f32const(Ieee32::with_bits(bits as u32))
++                } else {
++                    cur.ins().f64const(Ieee64::with_bits(bits))
++                };
++                Some(cur.ins().splat(vt, fc))
++            }
++            Rhs::Scalar(v) if !is_shift => Some(cur.ins().splat(vt, v)),
++            _ => None,
++        };
++        // Bounds checks are hoisted out of the vector body by clamping the
++        // vector loop to `min(n, len...)`; the checked scalar loop keeps the
++        // original panic behaviour for the tail.
++        let mut sb = match p.n {
++            Bound::Const(c) => cur.ins().iconst(types::I64, c),
++            Bound::Runtime(v) => v,
++        };
++        for &(lv, c) in &lens_vals {
++            let l = match c {
++                Some(c) => cur.ins().iconst(types::I64, c),
++                None => lv,
++            };
++            sb = cur.ins().umin(sb, l);
++        }
++        vbound = Some(sb);
++        if srcs.is_empty() {
++            // In-place: no other buffer can overlap this one.
++            cur.ins().jump(vh, &[p.init.into()]);
++        } else {
++            let size = cur.ins().iconst(types::I64, p.lanes.size() as i64);
++            // Only [start, bound) is touched; using the whole range would bail
++            // out when just the untouched prefix overlaps another buffer.
++            let span = cur.ins().isub(sb, p.init);
++            let lbytes = cur.ins().imul(span, size);
++            let pc = p.base_c;
++            let mut ov = None;
++            for src in srcs {
++                let d1 = cur.ins().isub(pc, src);
++                let o1 = cur.ins().icmp(IntCC::UnsignedLessThan, d1, lbytes);
++                let d2 = cur.ins().isub(src, pc);
++                let o2 = cur.ins().icmp(IntCC::UnsignedLessThan, d2, lbytes);
++                let o = cur.ins().bor(o1, o2);
++                ov = Some(match ov {
++                    Some(prev) => cur.ins().bor(prev, o),
++                    None => o,
++                });
++            }
++            let ov = ov.unwrap();
++            // `n*size` is only a faithful span when n < u64::MAX/size; for a
++            // larger runtime n the multiply wraps, so fall back to scalar.
++            let lim = cur.ins().iconst(types::I64, (u64::MAX / p.lanes.size()) as i64);
++            let big = cur.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, span, lim);
++            let ov = cur.ins().bor(ov, big);
++            let back = header_args(&p, p.init);
++            cur.ins().brif(ov, h, &back, vh, &[p.init.into()]);
++        }
++    }
++
++    {
++        let mut cur = FuncCursor::new(func).at_bottom(vh);
++        let step = cur.ins().iconst(types::I64, p.lanes.per_vec());
++        let nxt = cur.ins().iadd(vh_i, step);
++        let n = vbound.unwrap();
++        // `nxt` wraps for a start near u64::MAX (e.g. `usize::MAX` with a small
++        // n), which would falsely satisfy `nxt <= n`; require a non-wrapping
++        // increment as well as a complete vector.
++        let no_wrap = cur.ins().icmp(IntCC::UnsignedGreaterThan, nxt, vh_i);
++        let fits = cur.ins().icmp(IntCC::UnsignedLessThanOrEqual, nxt, n);
++        let cond = cur.ins().band(no_wrap, fits);
++        let back = header_args(&p, vh_i);
++        cur.ins().brif(cond, vb, &[vh_i.into()], h, &back);
++    }
++
++    {
++        let mut cur = FuncCursor::new(func).at_bottom(vb);
++        let shift = cur.ins().iconst(types::I64, p.lanes.shift());
++        let off = cur.ins().ishl(vb_i, shift);
++        let vt = p.lanes.vec();
++        let vload = p.load_lanes.vec();
++        let flags = MemFlagsData::new().with_notrap();
++        let addr_a = cur.ins().iadd(p.base_a, off);
++        let raw_a = cur.ins().load(vload, flags, addr_a, Offset32::new(0));
++        let va = if p.load_lanes == p.lanes {
++            raw_a
++        } else {
++            cur.ins().bitcast(vt, MemFlagsData::new(), raw_a)
++        };
++        let other = if matches!(p.op, Opcode::Ishl | Opcode::Ushr | Opcode::Sshr) {
++            // Shift counts are scalar-only (`iB` operand); the x64 lowering
++            // masks them exactly like the scalar path.
++            match p.rhs {
++                Rhs::IntConst(c) => cur.ins().iconst(p.lanes.scalar(), c),
++                Rhs::Scalar(v) => v,
++                _ => unreachable!("matcher restricts shift counts"),
++            }
++        } else {
++            match p.rhs {
++                Rhs::Mem(bb) => {
++                    let addr_b = cur.ins().iadd(bb, off);
++                    let raw_b = cur.ins().load(vload, flags, addr_b, Offset32::new(0));
++                    if p.load_lanes == p.lanes {
++                        raw_b
++                    } else {
++                        cur.ins().bitcast(vt, MemFlagsData::new(), raw_b)
++                    }
++                }
++                Rhs::Double => va,
++                // Constant/scalar operands are broadcast once in the guard.
++                _ => vother.expect("broadcast operand hoisted in the guard"),
++            }
++        };
++        let combined = match p.op {
++            Opcode::Bxor => cur.ins().bxor(va, other),
++            Opcode::Band => cur.ins().band(va, other),
++            Opcode::Bor => cur.ins().bor(va, other),
++            Opcode::Iadd => cur.ins().iadd(va, other),
++            Opcode::Isub => cur.ins().isub(va, other),
++            Opcode::Ishl => cur.ins().ishl(va, other),
++            Opcode::Ushr => cur.ins().ushr(va, other),
++            Opcode::Sshr => cur.ins().sshr(va, other),
++            Opcode::Imul => cur.ins().imul(va, other),
++            Opcode::Umin => cur.ins().umin(va, other),
++            Opcode::Umax => cur.ins().umax(va, other),
++            Opcode::Smin => cur.ins().smin(va, other),
++            Opcode::Smax => cur.ins().smax(va, other),
++            Opcode::Fadd => cur.ins().fadd(va, other),
++            Opcode::Fsub => cur.ins().fsub(va, other),
++            Opcode::Fmul => cur.ins().fmul(va, other),
++            Opcode::Fdiv => cur.ins().fdiv(va, other),
++            _ => unreachable!(),
++        };
++        let val = match p.k {
++            Some(k) => {
++                let kc = cur.ins().iconst(types::I32, k);
++                let kv = cur.ins().splat(types::I32X4, kc);
++                cur.ins().imul(combined, kv)
++            }
++            None => combined,
++        };
++        let addr_c = cur.ins().iadd(p.base_c, off);
++        cur.ins().store(flags, val, addr_c, Offset32::new(0));
++        let step = cur.ins().iconst(types::I64, p.lanes.per_vec());
++        let nxt = cur.ins().iadd(vb_i, step);
++        cur.ins().jump(vh, &[nxt.into()]);
++    }
++}
++
++fn binary(dfg: &DataFlowGraph, v: Value) -> Option<(Opcode, Value, Value)> {
++    let v = dfg.resolve_aliases(v);
++    let ValueDef::Result(inst, _) = dfg.value_def(v) else { return None };
++    let ir::InstructionData::Binary { opcode, args, .. } = dfg.insts[inst] else { return None };
++    Some((opcode, args[0], args[1]))
++}
++
++fn icmp_parts(dfg: &DataFlowGraph, v: Value) -> Option<(IntCC, Value, Value)> {
++    let v = dfg.resolve_aliases(v);
++    let ValueDef::Result(inst, _) = dfg.value_def(v) else { return None };
++    let ir::InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args, .. } = dfg.insts[inst]
++    else {
++        return None;
++    };
++    Some((cond, args[0], args[1]))
++}
++
++fn iconst_i64(dfg: &DataFlowGraph, v: Value) -> Option<i64> {
++    let v = dfg.resolve_aliases(v);
++    let ValueDef::Result(inst, _) = dfg.value_def(v) else { return None };
++    let ir::InstructionData::UnaryImm { opcode: Opcode::Iconst, imm, .. } = dfg.insts[inst] else {
++        return None;
++    };
++    Some(imm.bits())
++}
++
++fn fconst_bits(dfg: &DataFlowGraph, v: Value) -> Option<(u64, bool)> {
++    let v = dfg.resolve_aliases(v);
++    let ValueDef::Result(inst, _) = dfg.value_def(v) else { return None };
++    match dfg.insts[inst] {
++        ir::InstructionData::UnaryIeee32 { imm, .. } => Some((imm.bits() as u64, true)),
++        ir::InstructionData::UnaryIeee64 { imm, .. } => Some((imm.bits(), false)),
++        _ => None,
++    }
++}
++
++fn is_commutative(op: Opcode) -> bool {
++    matches!(
++        op,
++        Opcode::Bxor
++            | Opcode::Band
++            | Opcode::Bor
++            | Opcode::Iadd
++            | Opcode::Imul
++            | Opcode::Fadd
++            | Opcode::Fmul
++            | Opcode::Umin
++            | Opcode::Umax
++            | Opcode::Smin
++            | Opcode::Smax
++    )
++}
++
++fn base_and_off(
++    dfg: &DataFlowGraph,
++    addr: Value,
++    i: Value,
++    shift: i64,
++    size: i64,
++) -> Option<(Value, Value)> {
++    let (op, x, y) = binary(dfg, addr)?;
++    if op != Opcode::Iadd {
++        return None;
++    }
++    for (base, off) in [(x, y), (y, x)] {
++        if scaled_of(dfg, off, i, shift, size).is_some() {
++            return Some((base, off));
++        }
++    }
++    None
++}
++
++fn scaled_of(dfg: &DataFlowGraph, v: Value, i: Value, shift: i64, size: i64) -> Option<()> {
++    // `base + i` with no scaling (byte elements, shift 0).
++    if shift == 0 && dfg.resolve_aliases(v) == i {
++        return Some(());
++    }
++    let (op, a, b) = binary(dfg, v)?;
++    match op {
++        // `i << shift` only: the shifted value must be `i` (reject `shift << i`).
++        Opcode::Ishl if dfg.resolve_aliases(a) == i && iconst_i64(dfg, b) == Some(shift) => {
++            Some(())
++        }
++        // `i * size` is commutative.
++        Opcode::Imul
++            if (dfg.resolve_aliases(a) == i && iconst_i64(dfg, b) == Some(size))
++                || (dfg.resolve_aliases(b) == i && iconst_i64(dfg, a) == Some(size)) =>
++        {
++            Some(())
++        }
++        // `i + i` == `i * 2` (u16 addressing).
++        Opcode::Iadd
++            if size == 2 && dfg.resolve_aliases(a) == i && dfg.resolve_aliases(b) == i =>
++        {
++            Some(())
++        }
++        _ => None,
++    }
++}
++
++fn jumps_to(func: &Function, from: Block, target: Block) -> bool {
++    let Some(t) = func.layout.last_inst(from) else { return false };
++    if let ir::InstructionData::Jump { destination, .. } = func.dfg.insts[t] {
++        destination.block(&func.dfg.value_lists) == target
++    } else {
++        false
++    }
++}
++
++fn preds(func: &Function, target: Block) -> Vec<Block> {
++    let mut out = Vec::new();
++    for b in func.layout.blocks() {
++        if let Some(t) = func.layout.last_inst(b) {
++            for d in func.dfg.insts[t]
++                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
++            {
++                if d.block(&func.dfg.value_lists) == target {
++                    out.push(b);
++                }
++            }
++        }
++    }
++    out
++}
++
++/// Follow a straight-line body chain from `start` back to `h`. Every block must
++/// have exactly one predecessor (the previous chain block, or `h` for the first),
++/// no block parameters, and end in an argument-less `jump`; the final block jumps
++/// to `h`. Returns the chain (`start` .. last, excluding `h`), or None.
++/// Like [`body_chain`], but tolerates the bounds checks rustc emits for slice
++/// indexing: a `brif` on `i < len` whose other edge traps. The safe edge must
++/// continue the chain and the length is recorded so the vector loop can stop
++/// before the first possibly out-of-bounds index.
++fn body_chain_checked(
++    func: &Function,
++    start: Block,
++    h: Block,
++) -> Option<(Vec<Block>, Vec<Value>)> {
++    let dfg = &func.dfg;
++    let params = dfg.block_params(h);
++    if params.is_empty() {
++        return None;
++    }
++    let i = params[0];
++    let mut chain: Vec<Block> = Vec::new();
++    let mut lens: Vec<Value> = Vec::new();
++    let mut cur = start;
++    let mut expect_pred = h;
++    loop {
++        if chain.len() > 24 || cur == h {
++            vdbg!("chain: too long or closed at {:?}", cur);
++            return None;
++        }
++        if !dfg.block_params(cur).is_empty() {
++            vdbg!("chain: {:?} has params", cur);
++            return None;
++        }
++        let Some(t) = func.layout.last_inst(cur) else {
++            vdbg!("chain: {:?} has no terminator", cur);
++            return None;
++        };
++        if !matches!(
++            dfg.insts[t],
++            ir::InstructionData::Jump { .. } | ir::InstructionData::Brif { .. }
++        ) {
++            vdbg!("chain: {:?} terminator is {:?}", cur, dfg.insts[t].opcode());
++            return None;
++        }
++        let q = preds(func, cur);
++        if q.len() != 1 || q[0] != expect_pred {
++            vdbg!("chain: {:?} preds {:?} != [{:?}]", cur, q, expect_pred);
++            return None;
++        }
++        chain.push(cur);
++        match &dfg.insts[t] {
++            ir::InstructionData::Jump { destination, .. } => {
++                let nxt = destination.block(&dfg.value_lists);
++                if nxt == h {
++                    return Some((chain, lens));
++                }
++                if destination.args(&dfg.value_lists).count() != 0 {
++                    vdbg!("chain: {:?} jump carries args", cur);
++                    return None;
++                }
++                expect_pred = cur;
++                cur = nxt;
++            }
++            ir::InstructionData::Brif { arg: cond, blocks, .. } => {
++                let Some((len, safe_true)) = check_len(dfg, *cond, i) else {
++                    vdbg!("chain: {:?} brif is not a bounds check", cur);
++                    return None;
++                };
++                if blocks[0].args(&dfg.value_lists).count() != 0
++                    || blocks[1].args(&dfg.value_lists).count() != 0
++                {
++                    vdbg!("chain: {:?} brif carries args", cur);
++                    return None;
++                }
++                let b0 = blocks[0].block(&dfg.value_lists);
++                let b1 = blocks[1].block(&dfg.value_lists);
++                let (safe, panic) = if safe_true { (b0, b1) } else { (b1, b0) };
++                if safe == h || !is_panic_block(func, panic) {
++                    vdbg!("chain: {:?} safe={:?} panic={:?} not a panic block", cur, safe, panic);
++                    return None;
++                }
++                lens.push(len);
++                expect_pred = cur;
++                cur = safe;
++            }
++            _ => return None,
++        }
++    }
++}
++
++/// `cond` as an in-bounds test on `i`: the length and whether the true edge is
++/// the in-bounds one. Only strict `<` forms (`i < len`, `len > i`, `i >= len`,
++/// `len <= i`); `<=` would not exclude `i == len`.
++fn check_len(dfg: &DataFlowGraph, cond: Value, i: Value) -> Option<(Value, bool)> {
++    let (cc, a, b) = icmp_parts(dfg, cond)?;
++    let a = dfg.resolve_aliases(a);
++    let b = dfg.resolve_aliases(b);
++    let i = dfg.resolve_aliases(i);
++    if a == i {
++        match cc {
++            IntCC::UnsignedLessThan => Some((b, true)),
++            IntCC::UnsignedGreaterThanOrEqual => Some((b, false)),
++            _ => None,
++        }
++    } else if b == i {
++        match cc {
++            IntCC::UnsignedGreaterThan => Some((a, true)),
++            IntCC::UnsignedLessThanOrEqual => Some((a, false)),
++            _ => None,
++        }
++    } else {
++        None
++    }
++}
++
++/// The header may be re-run once per iteration in the scalar loop; the vector
++/// prefix skips those executions, so the header must be effect-free.
++fn header_is_pure(func: &Function, h: Block, term: Inst) -> bool {
++    for inst in func.layout.block_insts(h) {
++        if inst == term {
++            continue;
++        }
++        let op = func.dfg.insts[inst].opcode();
++        if op.is_call()
++            || op.can_load()
++            || op.can_store()
++            || op.can_trap()
++            || op.other_side_effects()
++        {
++            return false;
++        }
++    }
++    true
++}
++
++fn is_panic_block(func: &Function, b: Block) -> bool {
++    func.layout
++        .block_insts(b)
++        .any(|inst| func.dfg.insts[inst].opcode() == Opcode::Trap)
++}
++
++fn body_chain(func: &Function, start: Block, h: Block) -> Option<Vec<Block>> {
++    let dfg = &func.dfg;
++    let mut chain: Vec<Block> = Vec::new();
++    let mut cur = start;
++    let mut expect_pred = h;
++    loop {
++        if chain.len() > 16 || cur == h {
++            return None;
++        }
++        if !dfg.block_params(cur).is_empty() {
++            return None;
++        }
++        let p = preds(func, cur);
++        if p.len() != 1 || p[0] != expect_pred {
++            return None;
++        }
++        let t = func.layout.last_inst(cur)?;
++        let ir::InstructionData::Jump { destination, .. } = dfg.insts[t] else {
++            return None; // brif / return / call: not a straight-line body
++        };
++        let q = preds(func, cur);
++        if q.len() != 1 || q[0] != expect_pred {
++            return None;
++        }
++        chain.push(cur);
++        let nxt = destination.block(&dfg.value_lists);
++        if nxt == h {
++            return Some(chain);
++        }
++        if destination.args(&dfg.value_lists).count() != 0 {
++            return None;
++        }
++        expect_pred = cur;
++        cur = nxt;
++    }
++}
++
++fn defined_outside_chain(
++    dfg: &DataFlowGraph,
++    layout: &Layout,
++    v: Value,
++    h: Block,
++    chain: &[Block],
++) -> bool {
++    let v = dfg.resolve_aliases(v);
++    let inside = |blk: Block| blk == h || chain.contains(&blk);
++    match dfg.value_def(v) {
++        ValueDef::Result(inst, _) => match layout.inst_block(inst) {
++            Some(blk) => !inside(blk),
++            None => true,
++        },
++        ValueDef::Param(blk, _) => !inside(blk),
++        _ => true,
++    }
++}
++
++fn defined_outside(dfg: &DataFlowGraph, layout: &Layout, v: Value, h: Block, b: Block) -> bool {
++    let v = dfg.resolve_aliases(v);
++    match dfg.value_def(v) {
++        ValueDef::Result(inst, _) => match layout.inst_block(inst) {
++            Some(blk) => blk != h && blk != b,
++            None => true,
++        },
++        ValueDef::Param(blk, _) => blk != h && blk != b,
++        _ => true,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Build `entry -> header(i) -> body -> exit`, with `inner` defined in the
++    /// body. `exit` either reads `inner` directly (escape) or not.
++    fn loop_with_body_value(exit_reads_inner: bool) -> Function {
++        let mut func = Function::new();
++        let entry = func.dfg.make_block();
++        let header = func.dfg.make_block();
++        let body = func.dfg.make_block();
++        let exit = func.dfg.make_block();
++
++        let mut cur = FuncCursor::new(&mut func);
++        cur.insert_block(entry);
++        let zero = cur.ins().iconst(types::I64, 0);
++        cur.ins().jump(header, &[zero.into()]);
++
++        cur.insert_block(header);
++        let i = cur.func.dfg.append_block_param(header, types::I64);
++        let k = cur.ins().iconst(types::I64, 8);
++        let c = cur.ins().icmp(IntCC::UnsignedLessThan, i, k);
++        cur.ins().brif(c, body, &[], exit, &[]);
++
++        cur.insert_block(body);
++        let one = cur.ins().iconst(types::I64, 1);
++        let inner = cur.ins().iadd(i, one);
++        cur.ins().jump(header, &[inner.into()]);
++
++        cur.insert_block(exit);
++        if exit_reads_inner {
++            cur.ins().return_(&[inner]);
++        } else {
++            cur.ins().return_(&[]);
++        }
++        drop(cur);
++        func
++    }
++
++    /// A value defined inside the loop region and read from outside it must be
++    /// reported: the vector-only path would not define it.
++    #[test]
++    fn loop_value_escapes_reports_a_direct_outside_read() {
++        let func = loop_with_body_value(true);
++        let blocks: Vec<Block> = func.layout.blocks().collect();
++        // entry, header, body, exit in layout order.
++        assert!(
++            loop_value_escapes(&func, &blocks[1..3], &[]),
++            "a body-defined value read outside the loop must be reported"
++        );
++    }
++
++    /// The same value used only inside the region is not reported.
++    #[test]
++    fn loop_value_escapes_ignores_region_internal_uses() {
++        let func = loop_with_body_value(false);
++        let blocks: Vec<Block> = func.layout.blocks().collect();
++        assert!(
++            !loop_value_escapes(&func, &blocks[1..3], &[]),
++            "a value used only inside the loop must not be reported"
++        );
++    }
++}
++
++#[cfg(test)]
++mod rot_tests {
++    use super::*;
++
++    /// `entry -> h(i, acc) -> b -> brif(i2 != n) -> h / exit(x)`; the exit either
++    /// returns its own parameter `x` (legal) or reads `acc2` directly (illegal on
++    /// the vector-only path).
++    fn rotated_sum(exit_reads_acc2: bool) -> (Function, Block) {
++        let mut func = Function::new();
++        let entry = func.dfg.make_block();
++        let h = func.dfg.make_block();
++        let b = func.dfg.make_block();
++        let exit = func.dfg.make_block();
++        let slot =
++            func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 64, 0));
++        let flags = MemFlagsData::new().with_notrap();
++
++        let mut cur = FuncCursor::new(&mut func);
++        cur.insert_block(entry);
++        let base = cur.ins().stack_addr(types::I64, slot, 0);
++        let n = cur.ins().iconst(types::I64, 8);
++        let z64 = cur.ins().iconst(types::I64, 0);
++        let z32 = cur.ins().iconst(types::I32, 0);
++        cur.ins().jump(h, &[z64.into(), z32.into()]);
++
++        cur.insert_block(h);
++        let i = cur.func.dfg.append_block_param(h, types::I64);
++        let acc = cur.func.dfg.append_block_param(h, types::I32);
++        cur.ins().jump(b, &[]);
++
++        cur.insert_block(b);
++        let sh = cur.ins().iconst(types::I64, 2);
++        let off = cur.ins().ishl(i, sh);
++        let addr = cur.ins().iadd(base, off);
++        let v = cur.ins().load(types::I32, flags, addr, crate::ir::immediates::Offset32::new(0));
++        let acc2 = cur.ins().iadd(acc, v);
++        let one = cur.ins().iconst(types::I64, 1);
++        let i2 = cur.ins().iadd(i, one);
++        let c = cur.ins().icmp(IntCC::NotEqual, i2, n);
++        cur.ins().brif(c, h, &[i2.into(), acc2.into()], exit, &[acc2.into()]);
++
++        cur.insert_block(exit);
++        let x = cur.func.dfg.append_block_param(exit, types::I32);
++        if exit_reads_acc2 {
++            cur.ins().return_(&[acc2]);
++        } else {
++            cur.ins().return_(&[x]);
++        }
++        drop(cur);
++        (func, h)
++    }
++
++    #[test]
++    fn rotated_reduction_is_matched() {
++        let (func, h) = rotated_sum(false);
++        assert!(
++            match_reduction_rot(&func, h).is_some(),
++            "the baseline rotated sum should match"
++        );
++    }
++
++    #[test]
++    fn rotated_reduction_with_direct_acc2_read_is_rejected() {
++        let (func, h) = rotated_sum(true);
++        assert!(
++            match_reduction_rot(&func, h).is_none(),
++            "a direct read of acc2 outside the loop must be rejected"
++        );
++    }
++}

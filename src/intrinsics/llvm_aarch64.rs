@@ -82,7 +82,7 @@ pub(super) fn codegen_aarch64_llvm_intrinsic_call<'tcx>(
 
             let a_ptr = a.force_stack(fx).0.get_addr(fx);
             let res_place = CPlace::new_stack_slot(fx, ret.layout());
-            let res_ptr = res_place.to_ptr().get_addr(fx);
+            let res_ptr = res_place.to_ptr(fx).get_addr(fx);
 
             codegen_inline_asm_inner(
                 fx,
@@ -117,7 +117,7 @@ pub(super) fn codegen_aarch64_llvm_intrinsic_call<'tcx>(
 
             let a_ptr = a.force_stack(fx).0.get_addr(fx);
             let res_place = CPlace::new_stack_slot(fx, ret.layout());
-            let res_ptr = res_place.to_ptr().get_addr(fx);
+            let res_ptr = res_place.to_ptr(fx).get_addr(fx);
 
             codegen_inline_asm_inner(
                 fx,
@@ -153,7 +153,7 @@ pub(super) fn codegen_aarch64_llvm_intrinsic_call<'tcx>(
             let a_ptr = a.force_stack(fx).0.get_addr(fx);
             let b_ptr = b.force_stack(fx).0.get_addr(fx);
             let res_place = CPlace::new_stack_slot(fx, ret.layout());
-            let res_ptr = res_place.to_ptr().get_addr(fx);
+            let res_ptr = res_place.to_ptr(fx).get_addr(fx);
 
             codegen_inline_asm_inner(
                 fx,
@@ -448,7 +448,7 @@ pub(super) fn codegen_aarch64_llvm_intrinsic_call<'tcx>(
                 let t_idx = fx.bcx.ins().uextend(fx.pointer_type, idx_lane);
                 let t_lane = t.value_lane_dyn(fx, t_idx).load_scalar(fx);
                 let res = fx.bcx.ins().select(is_zero, zero, t_lane);
-                ret.place_lane(fx, i).to_ptr().store(fx, res, MemFlagsData::trusted());
+                ret.place_lane(fx, i).to_ptr(fx).store(fx, res, MemFlagsData::trusted());
             }
         }
         "llvm.aarch64.neon.tbl1.v16i8" => {
@@ -462,7 +462,7 @@ pub(super) fn codegen_aarch64_llvm_intrinsic_call<'tcx>(
                 let t_idx = fx.bcx.ins().uextend(fx.pointer_type, idx_lane);
                 let t_lane = t.value_lane_dyn(fx, t_idx).load_scalar(fx);
                 let res = fx.bcx.ins().select(is_zero, zero, t_lane);
-                ret.place_lane(fx, i).to_ptr().store(fx, res, MemFlagsData::trusted());
+                ret.place_lane(fx, i).to_ptr(fx).store(fx, res, MemFlagsData::trusted());
             }
         }
 

@@ -58,7 +58,7 @@ pub(super) fn codegen_with_call_return_arg<'tcx>(
                 (None, Some(ret_ptr.get_addr(fx)))
             } else {
                 let place = CPlace::new_stack_slot(fx, ret_arg_abi.layout);
-                (Some(place), Some(place.to_ptr().get_addr(fx)))
+                (Some(place), Some(place.to_ptr(fx).get_addr(fx)))
             }
         }
         PassMode::IndirectUnsized { attrs: _, meta_attrs: _ } => {
