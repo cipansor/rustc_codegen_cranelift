@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::build_sysroot::{SysrootConfig, SysrootKind};
@@ -12,6 +13,28 @@ use crate::utils::{CargoProject, Compiler, LogGroup, ensure_empty_dir, spawn_and
 use crate::{CodegenBackend, build_sysroot, config};
 
 static BUILD_EXAMPLE_OUT_DIR: RelPath = RelPath::build("example");
+
+/// Read the optimised CLIF dump of `first_of` from `dir`, if there is one.
+///
+/// cg_clif writes one file per function next to the output, named after the
+/// mangled symbol, so the file is matched by its suffix. A missing directory
+/// means "no dump" (cg_clif did not run or wrote nothing); any other I/O
+/// failure is returned so the caller can report it instead of blaming the
+/// compiler.
+fn read_clif_dump(dir: &Path) -> std::io::Result<Option<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.to_str().is_some_and(|name| name.ends_with("first_of.opt.clif")) {
+            return fs::read_to_string(path).map(Some);
+        }
+    }
+    Ok(None)
+}
 
 struct TestCase {
     config: &'static str,
@@ -111,24 +134,25 @@ const BASE_SYSROOT_SUITE: &[TestCase] = &[
                 .expect("failed to run rustc for the CLIF dump");
 
             let dump_dir = BUILD_EXAMPLE_OUT_DIR.to_path(&runner.dirs).join("inline_static.clif");
-            let dump = fs::read_dir(&dump_dir).ok().and_then(|entries| {
-                entries
-                    .filter_map(|entry| {
-                        let path = entry.unwrap().path();
-                        path.to_str().filter(|name| name.ends_with("first_of.opt.clif"))?;
-                        Some(fs::read_to_string(path).unwrap())
-                    })
-                    .next()
-            });
-            let Some(dump) = dump else {
-                panic!(
-                    "no optimised CLIF dump for `first_of` in {}\n\
-                     rustc {:?}\n\
-                     stderr:\n{}",
-                    dump_dir.display(),
+            let context = || {
+                format!(
+                    "rustc {:?}\nstderr:\n{}",
                     output.status,
                     String::from_utf8_lossy(&output.stderr),
-                );
+                )
+            };
+            let dump = match read_clif_dump(&dump_dir) {
+                Ok(Some(dump)) => dump,
+                Ok(None) => panic!(
+                    "no optimised CLIF dump for `first_of` in {}\n{}",
+                    dump_dir.display(),
+                    context(),
+                ),
+                Err(err) => panic!(
+                    "cannot read the CLIF dump in {}: {err}\n{}",
+                    dump_dir.display(),
+                    context(),
+                ),
             };
 
             assert!(
