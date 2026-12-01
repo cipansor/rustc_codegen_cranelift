@@ -17,11 +17,11 @@ static BUILD_EXAMPLE_OUT_DIR: RelPath = RelPath::build("example");
 /// Read the optimised CLIF dump of `first_of` from `dir`, if there is one.
 ///
 /// cg_clif writes one file per function next to the output, named after the
-/// mangled symbol, so the file is matched by its suffix. A missing directory
+/// symbol, so the file is matched by its suffix. A missing directory
 /// means "no dump" (cg_clif did not run or wrote nothing); any other I/O
 /// failure is returned so the caller can report it instead of blaming the
 /// compiler.
-fn read_clif_dump(dir: &Path) -> std::io::Result<Option<String>> {
+fn read_clif_dump(dir: &Path, name: &str) -> std::io::Result<Option<String>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -29,7 +29,7 @@ fn read_clif_dump(dir: &Path) -> std::io::Result<Option<String>> {
     };
     for entry in entries {
         let path = entry?.path();
-        if path.to_str().is_some_and(|name| name.ends_with("first_of.opt.clif")) {
+        if path.to_str().is_some_and(|file| file.ends_with(name)) {
             return fs::read_to_string(path).map(Some);
         }
     }
@@ -141,7 +141,7 @@ const BASE_SYSROOT_SUITE: &[TestCase] = &[
                     String::from_utf8_lossy(&output.stderr),
                 )
             };
-            let dump = match read_clif_dump(&dump_dir) {
+            let dump = match read_clif_dump(&dump_dir, "first_of.opt.clif") {
                 Ok(Some(dump)) => dump,
                 Ok(None) => panic!(
                     "no optimised CLIF dump for `first_of` in {}\n{}",
@@ -176,6 +176,56 @@ const BASE_SYSROOT_SUITE: &[TestCase] = &[
         // inspect, and the example must still build and run under it.
         runner.run_rustc(FLAGS);
         runner.run_out_command("inline_static", &[]);
+    }),
+    TestCase::custom("aot.volatile", &|runner| {
+        // The copy and the reads only get optimised at a non-zero opt-level, so
+        // the inline tests would not exercise them.
+        const FLAGS: [&str; 2] = ["-Copt-level=2", "example/volatile.rs"];
+
+        if runner.uses_cg_clif {
+            // A volatile copy has to stay a `fence` followed by a `%Memcpy`
+            // call. Inlining it into plain moves drops the ordering fence and
+            // lets the optimiser treat the copy as ordinary memory traffic.
+            let output = runner
+                .rustc_command(FLAGS)
+                .arg("--emit=llvm-ir")
+                .output()
+                .expect("failed to run rustc for the CLIF dump");
+            let context = || {
+                format!(
+                    "rustc {:?}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr),
+                )
+            };
+            let dump_dir = BUILD_EXAMPLE_OUT_DIR.to_path(&runner.dirs).join("volatile.clif");
+            let dump = match read_clif_dump(&dump_dir, "volatile_copy.opt.clif") {
+                Ok(Some(dump)) => dump,
+                Ok(None) => panic!(
+                    "no optimised CLIF dump for `volatile_copy` in {}\n{}",
+                    dump_dir.display(),
+                    context(),
+                ),
+                Err(err) => panic!(
+                    "cannot read the CLIF dump in {}: {err}\n{}",
+                    dump_dir.display(),
+                    context(),
+                ),
+            };
+            // The `%Memcpy` declaration itself survives inlining (it is only
+            // emitted when used), so the call is what has to be there.
+            assert!(
+                dump.contains("fn0 = %Memcpy") && dump.contains("call fn0("),
+                "the volatile copy is no longer a `%Memcpy` call:\n{dump}"
+            );
+            assert!(
+                dump.contains("fence"),
+                "the volatile copy lost the fence that orders it:\n{dump}"
+            );
+        }
+
+        runner.run_rustc(FLAGS);
+        runner.run_out_command("volatile", &[]);
     }),
     TestCase::custom("aot.powi_libcall_signature", &|runner| {
         let mut cmd = runner.rustc_command(["example/powi-libcall-signature.rs"]);

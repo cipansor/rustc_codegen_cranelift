@@ -463,6 +463,11 @@ fn codegen_regular_intrinsic_call<'tcx>(
                 count
             };
 
+            // A fence orders the copy against the accesses around it, and it is
+            // what tells the passes the call must stay a call: `memcpy_inline`
+            // skips a `Memcpy` that a fence precedes, and a real call keeps the
+            // copy from being turned into mergeable moves.
+            let _ = fx.bcx.ins().fence();
             // FIXME make the copy actually volatile when using emit_small_mem{cpy,move}
             if intrinsic == sym::volatile_copy_nonoverlapping_memory {
                 // FIXME emit_small_memcpy

@@ -27,8 +27,17 @@ impl Pass for MemcpyInlinePass {
         let blocks: Vec<ir::Block> = pctx.ctx.func.layout.blocks().collect();
         for block in blocks {
             let insts: Vec<ir::Inst> = pctx.ctx.func.layout.block_insts(block).collect();
+            // A volatile copy is emitted as `fence; call %Memcpy`; rewriting it
+            // into plain moves would drop both the fence's ordering and the
+            // volatility, so the rest of the block is left alone.
+            let mut saw_fence = false;
             for inst in insts {
-                if pctx.ctx.func.dfg.insts[inst].opcode() != Opcode::Call {
+                let opcode = pctx.ctx.func.dfg.insts[inst].opcode();
+                if opcode == Opcode::Fence {
+                    saw_fence = true;
+                    continue;
+                }
+                if saw_fence || opcode != Opcode::Call {
                     continue;
                 }
                 let ir::InstructionData::Call { func_ref, args, .. } =
