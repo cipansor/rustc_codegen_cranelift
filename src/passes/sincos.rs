@@ -16,6 +16,11 @@ pub fn run(
     func: &mut ir::Function,
     analyses: &mut crate::analyses::Analyses,
 ) -> bool {
+    // Apple's libm exports neither `sincos` nor `sincosf`, so fusing there turns
+    // a correct call pair into an undefined symbol at link time.
+    if module.isa().triple().operating_system.is_like_darwin() {
+        return false;
+    }
     let ptr_ty = module.isa().pointer_type();
     let call_conv = func.signature.call_conv;
 
@@ -118,7 +123,25 @@ pub fn run(
             bytes,
             align_shift,
         ));
-        let mut pos = FuncCursor::new(func).at_inst(sin.inst);
+        // Both results are defined by this one call, so it has to precede every
+        // use of either. When the cosine call comes first in the block, its
+        // result can already be used before the sine call.
+        let at = if cos.block == sin.block {
+            let mut at = sin.inst;
+            for inst in func.layout.block_insts(sin.block) {
+                if inst == cos.inst {
+                    at = cos.inst;
+                    break;
+                }
+                if inst == sin.inst {
+                    break;
+                }
+            }
+            at
+        } else {
+            sin.inst
+        };
+        let mut pos = FuncCursor::new(func).at_inst(at);
         let s_addr = pos.ins().stack_addr(ptr_ty, s_slot, 0);
         let c_addr = pos.ins().stack_addr(ptr_ty, c_slot, 0);
         pos.ins().call(func_ref, &[sin.arg, s_addr, c_addr]);

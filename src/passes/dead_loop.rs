@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cranelift_codegen::ir::{self, Block, Inst, Value};
 
-use super::util::{block_is_pure, term_successors};
+use super::util::{block_is_pure, iconst_bits, term_successors};
 
 fn predecessor_map(func: &ir::Function) -> BTreeMap<Block, Vec<Block>> {
     let mut map: BTreeMap<Block, Vec<Block>> = BTreeMap::new();
@@ -50,7 +50,12 @@ fn advances_counter_by_one(
     let ir::InstructionData::IntCompare { cond: cc, args, .. } = &func.dfg.insts[cinst] else {
         return false;
     };
-    // Only "increasing toward the bound" comparisons terminate with a +1 step.
+    // Only "increasing toward the bound" comparisons can terminate with a +1
+    // step, and only when `+1` cannot wrap past the exit: for
+    // `while i <= u64::MAX { i = i.wrapping_add(1) }` the exit is unreachable,
+    // so deleting the loop would turn a hang into a return. `<` is safe because
+    // entering the body proves `iv < bound`; `<=` needs a constant bound below
+    // the type's maximum, and `==`/`!=` need a constant to prove it is reached.
     if !matches!(
         cc,
         IntCC::Equal
@@ -75,6 +80,22 @@ fn advances_counter_by_one(
     let Some(pos) = params.iter().position(|p| func.dfg.resolve_aliases(*p) == iv) else {
         return false;
     };
+    let bound = if func.dfg.resolve_aliases(args[0]) == iv { args[1] } else { args[0] };
+    let bound_bits = iconst_bits(func, bound);
+    let width = func.dfg.value_type(bound).bits();
+    let terminates = match cc {
+        IntCC::UnsignedLessThan | IntCC::SignedLessThan => true,
+        IntCC::UnsignedLessThanOrEqual => {
+            bound_bits.is_some_and(|c| c < u64::MAX >> (64 - width))
+        }
+        IntCC::SignedLessThanOrEqual => bound_bits
+            .is_some_and(|c| (c as i64) < (i64::MAX >> (64 - width))),
+        IntCC::Equal | IntCC::NotEqual => bound_bits.is_some(),
+        _ => false,
+    };
+    if !terminates {
+        return false;
+    }
     for &b in region {
         if b == h {
             continue;

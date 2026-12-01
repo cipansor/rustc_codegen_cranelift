@@ -20,6 +20,13 @@ impl SsaKind {
 pub(crate) fn analyze(fx: &FunctionCx<'_, '_, '_>) -> IndexVec<Local, SsaKind> {
     let mut flag_map =
         fx.mir.local_decls.iter().map(|_| SsaKind::MaybeSsa).collect::<IndexVec<Local, SsaKind>>();
+    // A value kept in a variable has no storage of its own: each shared borrow
+    // materializes a fresh stack slot (see `CPlace::force_to_stack`). Two
+    // borrow sites would then hand out two addresses for one local, and
+    // `ptr::eq(&x, &x)` would be false. The borrow checker keeps the local
+    // unmodified while a borrow is live, but it does not make the address
+    // unobservable, so a local borrowed at more than one site keeps a slot.
+    let mut shared_borrows: Vec<u32> = vec![0; fx.mir.local_decls.len()];
 
     for bb in fx.mir.basic_blocks.iter() {
         for stmt in bb.statements.iter() {
@@ -36,6 +43,7 @@ pub(crate) fn analyze(fx: &FunctionCx<'_, '_, '_>) -> IndexVec<Local, SsaKind> {
                     if !SsaKind::MaybeSsa.is_ssa(fx, ty) {
                         flag_map[place.local] = SsaKind::NotSsa;
                     }
+                    shared_borrows[place.local.as_usize()] += 1;
                 }
                 // A mutable or raw borrow that points *into* the local's own storage (the local
                 // itself, or a field/array element of it) hands out a pointer through which the
@@ -53,6 +61,12 @@ pub(crate) fn analyze(fx: &FunctionCx<'_, '_, '_>) -> IndexVec<Local, SsaKind> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    for (local, &count) in shared_borrows.iter().enumerate() {
+        if count > 1 {
+            flag_map[Local::from_usize(local)] = SsaKind::NotSsa;
         }
     }
 

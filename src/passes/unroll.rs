@@ -19,8 +19,8 @@
 //! LLVM's advantage there is exactly this reassociation (plus unrolling).
 //!
 //! A body-duplicating unroller is also implemented, but it does not shorten the
-//! carried chain and measured slower, so it is off unless `CLIF_UNROLL_CLONE`
-//! is set.
+//! carried chain, so it only runs when the affine paths do not apply; it is on
+//! by default and `CLIF_NO_UNROLL_CLONE` turns it off.
 
 use std::collections::{HashMap as FxHashMap, HashSet as FxHashSet};
 
@@ -162,8 +162,11 @@ fn merge_blocks(func: &mut ir::Function) {
             }
             // Apply the aliases only after every parameter validated: aliasing as
             // we went would leave the block half-rewritten when a later argument
-            // could not be substituted.
-            for (param, value) in subst {
+            // could not be substituted. `change_to_alias` requires the value to be
+            // detached, and removing the rightmost parameter first is what keeps
+            // `remove_block_param` from sliding the ones still to come.
+            for (param, value) in subst.into_iter().rev() {
+                func.dfg.remove_block_param(param);
                 func.dfg.change_to_alias(param, value);
             }
             for inst in func.layout.block_insts(block).collect::<Vec<_>>() {
@@ -560,16 +563,34 @@ fn narrow_uint_fcvt(func: &mut ir::Function, analyses: &mut crate::analyses::Ana
     if targets.is_empty() {
         return;
     }
+    let single_pred: FxHashMap<ir::Block, ir::Block> = {
+        let cfg = analyses.cfg(func);
+        let mut m = FxHashMap::default();
+        for block in func.layout.blocks() {
+            let mut preds = cfg.pred_iter(block);
+            if let Some(p) = preds.next() {
+                if preds.next().is_none() {
+                    m.insert(block, p.block);
+                }
+            }
+        }
+        m
+    };
     let dom = analyses.domtree(func);
     let dbg = crate::tunables::unroll_debug();
     let mut changed = 0;
     for (inst, x) in targets {
-        let bound = upper_bound(func, &dom, inst, x).or_else(|| local_bound(func, x));
+        let bound = upper_bound(func, &dom, &single_pred, inst, x).or_else(|| local_bound(func, x));
         if dbg {
             eprintln!("[unroll]   fcvt x={x:?} bound={bound:?}");
         }
+        // The signed conversion is only exact when the value is below 2^63 *as
+        // a 64-bit integer*. A narrower value would be reinterpreted at its own
+        // width, so `x & 0x8000_0000_u32` (a bound of 2^31) would turn into a
+        // negative number.
+        let is_i64 = func.dfg.value_type(x) == ir::types::I64;
         if let Some(c) = bound {
-            if c < (1u64 << 63) {
+            if is_i64 && c < (1u64 << 63) {
                 if let ir::InstructionData::Unary { opcode, .. } = &mut func.dfg.insts[inst] {
                     *opcode = Opcode::FcvtFromSint;
                     changed += 1;
@@ -604,10 +625,17 @@ fn local_bound(func: &ir::Function, x: Value) -> Option<u64> {
 fn upper_bound(
     func: &ir::Function,
     dom: &cranelift_codegen::dominator_tree::DominatorTree,
+    single_pred: &FxHashMap<ir::Block, ir::Block>,
     inst: Inst,
     x: Value,
 ) -> Option<u64> {
     let Some(block) = func.layout.inst_block(inst) else { return None };
+    // The bound holds on the edge, so the block must only be reachable through
+    // it. Requiring a single predecessor and that predecessor to sit below the
+    // taken arm rules out a join that the untaken arm also reaches: for
+    // `if x < 7 {} else { f() }` followed by `x as f64`, the conversion's block
+    // is the join and `x < 7` does not hold there.
+    let pred = *single_pred.get(&block)?;
     let mut cur = dom.idom(block);
     while let Some(d) = cur {
         if let Some(term) = func.layout.last_inst(d) {
@@ -618,8 +646,14 @@ fn upper_bound(
                     {
                         let taken = blocks[0].block(&func.dfg.value_lists);
                         let nottaken = blocks[1].block(&func.dfg.value_lists);
-                        if dom.dominates(taken, block, &func.layout)
+                        if taken != nottaken
+                            && dom.dominates(taken, block, &func.layout)
                             && !dom.dominates(nottaken, block, &func.layout)
+                            && (if taken == block {
+                                pred == d
+                            } else {
+                                pred == taken || dom.dominates(taken, pred, &func.layout)
+                            })
                         {
                             if let Some(c) = upper_bound_from_icmp(func, cc, args[0], args[1], x) {
                                 return Some(c);
@@ -1057,21 +1091,28 @@ impl Affine {
 /// for the intermediate iterations, so they are only sound for a body that is
 /// free of calls, memory effects and traps. Partial/clone unrolling executes
 /// every clone, so it remains valid for such bodies.
-fn body_has_observable_effect(func: &ir::Function, plan: &Plan) -> bool {
-    func.layout.block_insts(plan.body).any(|inst| {
-        if inst == plan.back_edge {
-            return false;
-        }
-        let op = func.dfg.insts[inst].opcode();
-        op.is_call()
-            || op.is_branch()
-            || op.is_terminator()
-            || op.is_return()
-            || op.can_trap()
-            || op.other_side_effects()
-            || op.can_store()
-            || op.can_load()
-    })
+fn loop_has_observable_effect(func: &ir::Function, plan: &Plan) -> bool {
+    // The header runs once per iteration too, and the wide step executes it
+    // once per `factor` iterations, so a write there (`while { *p = i; i < n }`)
+    // would be skipped. Its own terminator is the loop test, not an effect.
+    let header_term = func.layout.last_inst(plan.header);
+    func.layout
+        .block_insts(plan.body)
+        .chain(func.layout.block_insts(plan.header))
+        .any(|inst| {
+            if inst == plan.back_edge || Some(inst) == header_term {
+                return false;
+            }
+            let op = func.dfg.insts[inst].opcode();
+            op.is_call()
+                || op.is_branch()
+                || op.is_terminator()
+                || op.is_return()
+                || op.can_trap()
+                || op.other_side_effects()
+                || op.can_store()
+                || op.can_load()
+        })
 }
 
 /// Compute the affine form of every instruction result in `plan.body`, starting
@@ -1805,7 +1846,7 @@ fn apply(func: &mut ir::Function, plan: &Plan, factor: u64) -> bool {
     // a chained body is only ever cloned.
     let forms = if plan.chain.len() == 1 { analyze_affine(func, plan) } else { None };
     if let Some(forms) = forms {
-        let pure_body = !body_has_observable_effect(func, plan);
+        let pure_body = !loop_has_observable_effect(func, plan);
         if crate::tunables::lane_debug() {
             match detect_lane(func, plan, &forms) {
                 Some(li) => eprintln!(
@@ -2066,8 +2107,12 @@ fn build_guard(
     bound_const: Option<u64>,
 ) -> Value {
     let iv = plan.iv;
+    // The constant shortcut builds an `I64` limit. A narrower induction value
+    // (a `u32` counter in a loop with a constant bound) would make the compare
+    // operands disagree in width, so it falls through to the general guard,
+    // which keeps the counter's own type.
     if let Some(b) = bound_const {
-        if b.checked_add(last).is_some() {
+        if pos.func.dfg.value_type(iv) == ir::types::I64 && b.checked_add(last).is_some() {
             // `limit` is the largest `iv` for which `iv + last` is still in
             // bounds; the wide path runs iff `iv < limit`.
             let strict = matches!(plan.cc, IntCC::UnsignedLessThan | IntCC::UnsignedGreaterThan);
@@ -2299,7 +2344,8 @@ fn apply_reassoc(func: &mut ir::Function, plan: &Plan, factor: u64, rows: &[Affi
 }
 
 /// Body-duplicating unroll: correct, but it does not shorten the carried
-/// dependency chain, so it is only used as a fallback when explicitly enabled.
+/// dependency chain, so it is only the fallback for loops the affine paths
+/// reject (`CLIF_NO_UNROLL_CLONE` disables it).
 fn apply_clone(func: &mut ir::Function, plan: &Plan, factor: u64) {
     let delta = plan.delta;
     let last = delta.checked_mul(factor - 1).expect("safe_factor bounds the step");
