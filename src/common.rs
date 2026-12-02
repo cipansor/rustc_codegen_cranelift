@@ -150,6 +150,66 @@ pub(crate) fn codegen_icmp_imm(
     }
 }
 
+/// Copy `bytes` bytes from `src` to `dst` when the size is a compile-time
+/// constant.
+///
+/// A multiple of 16 up to 64 bytes becomes one 16-byte vector load/store per
+/// chunk. `emit_small_memory_copy` would split the same copy into `i64` pairs,
+/// and a 32-byte `__m256i` round-trips through such a slot on every operation,
+/// so the chunk size decides how much of an AVX2 kernel's work is memory
+/// traffic. Wider or odd sizes keep the existing lowering.
+///
+/// The chunk loop stores each chunk as soon as it is loaded, which is only
+/// correct when the ranges cannot overlap: `ptr::copy` must behave like a copy
+/// through a temporary buffer. Overlapping copies therefore stay on
+/// `emit_small_memory_copy`, which loads every chunk before storing any.
+/// Whether the target's baseline ISA lowers 16-byte vector operations.
+///
+/// x86-64 has SSE2, aarch64 has NEON and s390x has the vector facility in its
+/// baseline; baseline riscv64 and arm do not, and asking Cranelift for a
+/// 16-byte load/store or a `splat` there fails in ISLE instead of falling back
+/// to scalar moves.
+pub(crate) fn has_baseline_vectors(module: &dyn Module) -> bool {
+    use target_lexicon::Architecture::*;
+    matches!(module.isa().triple().architecture, X86_64 | Aarch64(_) | S390x)
+}
+
+pub(crate) fn emit_const_copy(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    dst: Value,
+    src: Value,
+    bytes: u64,
+    non_overlapping: bool,
+) {
+    if non_overlapping
+        && bytes != 0
+        && bytes % 16 == 0
+        && bytes <= 64
+        && has_baseline_vectors(&*fx.module)
+    {
+        // The vector chunks make no alignment claim of their own; the callers
+        // pass `MemFlagsData::new()` (unaligned, trapping) at every site.
+        let flags = MemFlagsData::new();
+        let mut offset = 0i32;
+        while u64::from(offset as u32) < bytes {
+            let val = fx.bcx.ins().load(types::I8X16, flags, src, offset);
+            fx.bcx.ins().store(flags, val, dst, offset);
+            offset += 16;
+        }
+        return;
+    }
+    fx.bcx.emit_small_memory_copy(
+        fx.target_config,
+        dst,
+        src,
+        bytes,
+        1,
+        1,
+        non_overlapping,
+        MemFlagsData::new(),
+    );
+}
+
 pub(crate) fn codegen_bitcast(fx: &mut FunctionCx<'_, '_, '_>, dst_ty: Type, val: Value) -> Value {
     let mut flags = MemFlagsData::new();
     flags.set_endianness(match fx.tcx.data_layout.endian {
@@ -301,6 +361,16 @@ pub(crate) struct FunctionCx<'m, 'clif, 'tcx: 'm> {
 
     pub(crate) inline_asm: String,
     pub(crate) inline_asm_index: u32,
+
+    /// Whether the target can use SSE4.1 `roundss`/`roundsd`.
+    ///
+    /// `floor`/`ceil`/`trunc`/`nearest` lower to a single instruction only with
+    /// SSE4.1; on the x86-64 baseline Cranelift instead emits a soft-float
+    /// libcall. The integer round-trip used as the fallback is a few
+    /// instructions longer, so it must not replace the native instruction when
+    /// that instruction is available. Cached because `isa_flags()` allocates a
+    /// `Vec` and this is read at every rounding call site.
+    pub(crate) has_sse41: bool,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for FunctionCx<'_, '_, 'tcx> {

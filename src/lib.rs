@@ -56,6 +56,7 @@ mod allocator;
 mod analyze;
 mod base;
 mod cast;
+mod clifprof;
 mod codegen_f16_f128;
 mod codegen_i128;
 mod common;
@@ -79,6 +80,21 @@ mod unsize;
 mod unwind_module;
 mod value_and_place;
 mod vtable;
+
+// Cranelift optimization layer (same crate).
+pub mod analyses;
+pub mod pass;
+pub mod passes;
+pub mod passtime;
+pub mod tunables;
+
+pub use analyses::Analyses;
+pub use pass::{Pass, PassCtx, PassManager};
+pub(crate) use passes::inliner;
+pub use passes::{
+    BlockMemForwardPass, BoundsCheckPass, DeadLoopPass, DivTestPass, IfConvertPass,
+    MemcpyInlinePass, RecLoopPass, RotatePass, SincosPass, StoreForwardPass, UnrollPass,
+};
 
 mod prelude {
     pub(crate) use cranelift_codegen::Context;
@@ -234,7 +250,9 @@ impl CodegenBackend for CraneliftCodegenBackend {
             #[cfg(not(feature = "jit"))]
             tcx.dcx().fatal("jit support was disabled when compiling rustc_codegen_cranelift");
         } else {
-            Box::new(rustc_codegen_ssa::base::codegen_crate(driver::aot::AotDriver, tcx))
+            let out = rustc_codegen_ssa::base::codegen_crate(driver::aot::AotDriver, tcx);
+            crate::passtime::report("aot");
+            Box::new(out)
         }
     }
 
@@ -312,6 +330,13 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
     }
 
     use rustc_session::config::OptLevel;
+    // `-C opt-level` is the single optimization-intensity knob (matching
+    // rustc/LLVM and cg_clif): `0` skips the backend optimiser (egraph, LICM,
+    // ...) AND, via `set_optimize_for_runtime`, the Cranelift pass layer and
+    // inliner -- the standard "fastest build / debug" mode. `1/2/3/s/z` run
+    // the full pipeline.
+    let optimize = !matches!(sess.opts.optimize, OptLevel::No);
+    crate::tunables::set_optimize_for_runtime(optimize);
     match sess.opts.optimize {
         OptLevel::No => {
             flags_builder.set("opt_level", "none").unwrap();
@@ -321,8 +346,18 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
         | OptLevel::Size
         | OptLevel::SizeMin
         | OptLevel::Aggressive => {
-            flags_builder.set("opt_level", "speed_and_size").unwrap();
+            // LLVM maps `-O3` to a speed-only objective; cg_clif used to always
+            // ask Cranelift for `speed_and_size`, which lets the backend prefer
+            // shorter encodings over the fastest ones. `CLIF_OPT_LEVEL`
+            // overrides this for experimentation.
+            let level = crate::tunables::opt_level().unwrap_or("speed_and_size");
+            flags_builder.set("opt_level", level).unwrap();
         }
+    }
+    // The single-pass allocator builds ~0.7% faster but is markedly slower at
+    // runtime, so it stays an explicit, opt-in choice independent of opt-level.
+    if std::env::var_os("CLIF_FASTALLOC").is_some() {
+        flags_builder.set("regalloc_algorithm", "single_pass").unwrap();
     }
 
     if let target_lexicon::OperatingSystem::Windows = target_tuple.operating_system {
@@ -380,6 +415,86 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
     if let Architecture::X86_64 = target_tuple.architecture {
         if sess.target.features.split(',').any(|feat| feat == "+cmpxchg16b") {
             isa_builder.enable("has_cmpxchg16b").unwrap();
+        }
+    }
+
+    // Apply the target's features to the ISA builder. Without this the builder
+    // only sees the CPU name, so `+avx2`/`+bmi2`/`+fma` are silently dropped and
+    // code that relies on them (`memchr`, `aho-corasick`, `regex`) stays on the
+    // SSE2 or scalar path. Unknown names (e.g. `crt-static`) are not ISA
+    // features, so a failed `enable` is ignored.
+    let cg_features = &sess.opts.cg.target_feature;
+    let debug = std::env::var_os("CLIF_ISA_DEBUG").is_some();
+
+    // rustc spells the x86 features `avx2` / `sse4.1`, CLIF's settings are
+    // `has_avx2` / `has_sse41`, and one setting is spelled with an underscore.
+    fn clif_setting(name: &str) -> String {
+        match name {
+            "avxvnni" => "has_avx_vnni".to_string(),
+            other => format!("has_{}", other.replace('.', "")),
+        }
+    }
+
+    // `internal_target_features` adds the `-Ctarget-feature` flags to the
+    // target's own list; the raw strings are applied too so CLIF-specific
+    // names still work.
+    let enabled: Vec<&str> = sess
+        .internal_target_features
+        .iter()
+        .map(|f| f.as_str())
+        .chain(
+            sess.target
+                .features
+                .split(',')
+                .chain(cg_features.split(','))
+                .filter_map(|f| f.strip_prefix('+')),
+        )
+        .collect();
+    for &name in &enabled {
+        let mut res = isa_builder.enable(name);
+        if res.is_err() {
+            res = isa_builder.enable(&clif_setting(name));
+        }
+        if debug {
+            eprintln!("clif: target feature +{} -> {:?}", name, res);
+        }
+    }
+
+    // CLIF gates every VEX/EVEX encoding on `has_avx`, while rustc applies
+    // `-Ctarget-feature` without resolving the implied features: `+avx2` alone
+    // leaves `has_avx` unset and the backend silently keeps the SSE2 lowering.
+    if matches!(target_tuple.architecture, target_lexicon::Architecture::X86_64) {
+        let wants_avx = enabled.iter().any(|f| *f == "fma" || f.starts_with("avx"));
+        // AVX-512 implies AVX2, and AVX2 implies AVX; rustc applies the flags as
+        // written, so the implications have to be closed here.
+        let wants_avx512 = enabled.iter().any(|f| f.starts_with("avx512"));
+        if wants_avx512 {
+            let _ = isa_builder.set("has_avx2", "true");
+        }
+        if wants_avx || wants_avx512 {
+            let _ = isa_builder.set("has_avx", "true");
+        }
+        if debug {
+            eprintln!(
+                "clif: avx widening -> avx={} avx2={}",
+                wants_avx || wants_avx512,
+                wants_avx512
+            );
+        }
+    }
+
+    for feat in sess.target.features.split(',').chain(cg_features.split(',')) {
+        let Some(name) = feat.strip_prefix('-') else { continue };
+        let res = isa_builder.set(&clif_setting(name), "false");
+        if name == "c" {
+            // rustc's `-c` turns off both halves of the RISC-V compressed
+            // preset, which CLIF exposes as two settings; `set` rejects the
+            // preset name itself, so neither would otherwise be cleared.
+            let _ = isa_builder.set("has_zca", "false");
+            let _ = isa_builder.set("has_zcd", "false");
+        }
+        if debug {
+            eprintln!("clif: target feature -{} -> {:?}", name, res);
         }
     }
 

@@ -329,7 +329,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                 let a_idx = fx.bcx.ins().uextend(fx.pointer_type, a_idx);
                 let a_lane = a.value_lane_dyn(fx, a_idx).load_scalar(fx);
                 let res = fx.bcx.ins().select(is_zero, zero, a_lane);
-                ret.place_lane(fx, i).to_ptr().store(fx, res, MemFlagsData::trusted());
+                ret.place_lane(fx, i).to_ptr(fx).store(fx, res, MemFlagsData::trusted());
             }
 
             if intrinsic == "llvm.x86.avx2.pshuf.b" {
@@ -341,7 +341,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                     let a_idx = fx.bcx.ins().uextend(fx.pointer_type, a_idx);
                     let a_lane = a.value_lane_dyn(fx, a_idx).load_scalar(fx);
                     let res = fx.bcx.ins().select(is_zero, zero, a_lane);
-                    ret.place_lane(fx, i).to_ptr().store(fx, res, MemFlagsData::trusted());
+                    ret.place_lane(fx, i).to_ptr(fx).store(fx, res, MemFlagsData::trusted());
                 }
             }
         }
@@ -353,7 +353,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                 let index = idx.value_typed_lane(fx, fx.tcx.types.u32, j).load_scalar(fx);
                 let index = fx.bcx.ins().uextend(fx.pointer_type, index);
                 let value = a.value_lane_dyn(fx, index).load_scalar(fx);
-                ret.place_typed_lane(fx, fx.tcx.types.u32, j).to_ptr().store(
+                ret.place_typed_lane(fx, fx.tcx.types.u32, j).to_ptr(fx).store(
                     fx,
                     value,
                     MemFlagsData::trusted(),
@@ -407,12 +407,12 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
             let control1 = fx.bcx.ins().ushr_imm_u(imm8, 4);
             let res_high = select4(fx, a_high, a_low, b_high, b_low, control1);
 
-            ret.place_typed_lane(fx, fx.tcx.types.u128, 0).to_ptr().store(
+            ret.place_typed_lane(fx, fx.tcx.types.u128, 0).to_ptr(fx).store(
                 fx,
                 res_low,
                 MemFlagsData::trusted(),
             );
-            ret.place_typed_lane(fx, fx.tcx.types.u128, 1).to_ptr().store(
+            ret.place_typed_lane(fx, fx.tcx.types.u128, 1).to_ptr(fx).store(
                 fx,
                 res_high,
                 MemFlagsData::trusted(),

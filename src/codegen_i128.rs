@@ -68,7 +68,7 @@ pub(crate) fn maybe_codegen_mul_checked<'tcx>(
         AbiParam::new(types::I128),
         AbiParam::special(fx.pointer_type, ArgumentPurpose::Normal),
     ];
-    let args = [lhs.load_scalar(fx), rhs.load_scalar(fx), oflow_out_place.to_ptr().get_addr(fx)];
+    let args = [lhs.load_scalar(fx), rhs.load_scalar(fx), oflow_out_place.to_ptr(fx).get_addr(fx)];
     let ret = fx.lib_call(
         if is_signed { "__rust_i128_mulo" } else { "__rust_u128_mulo" },
         param_types,

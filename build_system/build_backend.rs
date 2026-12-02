@@ -43,6 +43,23 @@ pub(crate) fn build_backend(
 
     cmd.arg("--release");
 
+    // Use the patched cranelift when `patches/fetch-vendor.sh` and
+    // `patches/apply-vendor.sh` have populated `vendor/`. The LICM and
+    // vectorizer passes live in those copies. A `[patch]` section would change
+    // the resolved sources and force a `Cargo.lock` update, which `--locked`
+    // rejects, so the copies are swapped in with `paths` overrides instead:
+    // those are not recorded in the lockfile. The paths are relative to the
+    // workspace root, which also keeps them free of Windows separators.
+    let vendored: Vec<String> = ["cranelift-codegen", "cranelift-object", "regalloc2"]
+        .into_iter()
+        .filter(|name| dirs.source_dir.join("vendor").join(name).is_dir())
+        .map(|name| format!("\"vendor/{name}\""))
+        .collect();
+    if !vendored.is_empty() {
+        cmd.current_dir(&dirs.source_dir);
+        cmd.arg("--config").arg(format!("paths=[{}]", vendored.join(",")));
+    }
+
     eprintln!("[BUILD] rustc_codegen_cranelift");
     crate::utils::spawn_and_wait(cmd);
 

@@ -297,7 +297,7 @@ pub(super) fn adjust_arg_for_abi<'tcx>(
                 // local is moved.
                 let place = CPlace::new_stack_slot(fx, arg.layout());
                 place.write_cvalue(fx, arg);
-                smallvec![place.to_ptr().get_addr(fx)]
+                smallvec![place.to_ptr(fx).get_addr(fx)]
             }
         }
     }

@@ -5,6 +5,7 @@ use cranelift_codegen::ir::immediates::Offset32;
 use cranelift_frontend::Variable;
 use rustc_middle::ty::FnSig;
 use rustc_middle::ty::layout::HasTypingEnv;
+use rustc_target::spec::Arch;
 
 use crate::prelude::*;
 
@@ -111,7 +112,7 @@ impl<'tcx> CValue<'tcx> {
             CValueInner::ByVal(_) | CValueInner::ByValPair(_, _) => {
                 let cplace = CPlace::new_stack_slot(fx, layout);
                 cplace.write_cvalue(fx, self);
-                (cplace.to_ptr(), None)
+                (cplace.to_ptr(fx), None)
             }
         }
     }
@@ -214,15 +215,14 @@ impl<'tcx> CValue<'tcx> {
         let lane_layout = fx.layout_of(lane_ty);
         assert!(lane_idx < lane_count);
 
-        match self.0 {
-            CValueInner::ByVal(_) | CValueInner::ByValPair(_, _) => unreachable!(),
-            CValueInner::ByRef(ptr, None) => {
-                let field_offset = lane_layout.size * lane_idx;
-                let field_ptr = ptr.offset_i64(fx, i64::try_from(field_offset.bytes()).unwrap());
-                CValue::by_ref(field_ptr, lane_layout)
-            }
-            CValueInner::ByRef(_, Some(_)) => unreachable!(),
-        }
+        // A SIMD value may be register-resident (a `ByVal` CLIF vector). Reading a
+        // lane addresses memory, so spill it first; `force_stack` is a no-op for
+        // an already addressable value.
+        let (ptr, meta) = self.force_stack(fx);
+        assert!(meta.is_none());
+        let field_offset = lane_layout.size * lane_idx;
+        let field_ptr = ptr.offset_i64(fx, i64::try_from(field_offset.bytes()).unwrap());
+        CValue::by_ref(field_ptr, lane_layout)
     }
 
     /// Like [`CValue::value_field`] except using the passed type as lane type instead of the one
@@ -241,15 +241,11 @@ impl<'tcx> CValue<'tcx> {
             (lane_idx + 1) * lane_layout.size <= orig_lane_count * fx.layout_of(orig_lane_ty).size
         );
 
-        match self.0 {
-            CValueInner::ByVal(_) | CValueInner::ByValPair(_, _) => unreachable!(),
-            CValueInner::ByRef(ptr, None) => {
-                let field_offset = lane_layout.size * lane_idx;
-                let field_ptr = ptr.offset_i64(fx, i64::try_from(field_offset.bytes()).unwrap());
-                CValue::by_ref(field_ptr, lane_layout)
-            }
-            CValueInner::ByRef(_, Some(_)) => unreachable!(),
-        }
+        let (ptr, meta) = self.force_stack(fx);
+        assert!(meta.is_none());
+        let field_offset = lane_layout.size * lane_idx;
+        let field_ptr = ptr.offset_i64(fx, i64::try_from(field_offset.bytes()).unwrap());
+        CValue::by_ref(field_ptr, lane_layout)
     }
 
     /// Like [`CValue::value_lane`] except allowing a dynamically calculated lane index.
@@ -262,17 +258,12 @@ impl<'tcx> CValue<'tcx> {
         assert!(layout.ty.is_simd());
         let (_lane_count, lane_ty) = layout.ty.simd_size_and_type(fx.tcx);
         let lane_layout = fx.layout_of(lane_ty);
-        match self.0 {
-            CValueInner::ByVal(_) | CValueInner::ByValPair(_, _) => unreachable!(),
-            CValueInner::ByRef(ptr, None) => {
-                let lane_idx = clif_intcast(fx, lane_idx, fx.pointer_type, false);
-                let field_offset =
-                    fx.bcx.ins().imul_imm_u(lane_idx, lane_layout.size.bytes() as i64);
-                let field_ptr = ptr.offset_value(fx, field_offset);
-                CValue::by_ref(field_ptr, lane_layout)
-            }
-            CValueInner::ByRef(_, Some(_)) => unreachable!(),
-        }
+        let (ptr, meta) = self.force_stack(fx);
+        assert!(meta.is_none());
+        let lane_idx = clif_intcast(fx, lane_idx, fx.pointer_type, false);
+        let field_offset = fx.bcx.ins().imul_imm_u(lane_idx, lane_layout.size.bytes() as i64);
+        let field_ptr = ptr.offset_value(fx, field_offset);
+        CValue::by_ref(field_ptr, lane_layout)
     }
 
     /// If `ty` is signed, `const_val` must already be sign extended.
@@ -472,14 +463,28 @@ impl<'tcx> CPlace<'tcx> {
     }
 
     #[track_caller]
-    pub(crate) fn to_ptr(self) -> Pointer {
+    pub(crate) fn to_ptr(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> Pointer {
         match self.inner {
             CPlaceInner::Addr(ptr, None) => ptr,
             CPlaceInner::Addr(_, Some(_)) => bug!("Expected sized cplace, found {:?}", self),
-            CPlaceInner::Var(_, _) | CPlaceInner::VarPair(_, _, _) => {
-                bug!("Expected CPlace::Addr, found {:?}", self)
-            }
+            CPlaceInner::Var(_, _) | CPlaceInner::VarPair(_, _, _) => self.force_to_stack(fx),
         }
+    }
+
+    /// Materialize a stack slot holding this place's current value and return a pointer to it.
+    ///
+    /// Used for locals that are kept in a variable (see `crate::analyze`) but whose address is
+    /// needed at some point. The value is spilled to the freshly created slot so the returned
+    /// pointer stays in sync; later writes through the place update the variable again.
+    fn force_to_stack(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> Pointer {
+        let slot = CPlace::new_stack_slot(fx, self.layout);
+        let ptr = match slot.inner {
+            CPlaceInner::Addr(ptr, None) => ptr,
+            _ => unreachable!(),
+        };
+        let value = self.to_cvalue(fx);
+        slot.write_cvalue(fx, value);
+        ptr
     }
 
     #[track_caller]
@@ -561,11 +566,17 @@ impl<'tcx> CPlace<'tcx> {
             CPlaceInner::Var(_local, var) => {
                 let data = match from.1.backend_repr {
                     BackendRepr::Scalar(_) => CValue(from.0, dst_layout).load_scalar(fx),
-                    _ => {
-                        let (ptr, meta) = from.force_stack(fx);
-                        assert!(meta.is_none());
-                        CValue(CValueInner::ByRef(ptr, None), dst_layout).load_scalar(fx)
-                    }
+                    // A vector (or other non-scalar) already held in a register can be moved
+                    // straight into the destination variable; forcing it through a stack slot
+                    // would add a store/load round-trip around every SIMD op.
+                    _ => match from.0 {
+                        CValueInner::ByVal(val) => val,
+                        _ => {
+                            let (ptr, meta) = from.force_stack(fx);
+                            assert!(meta.is_none());
+                            CValue(CValueInner::ByRef(ptr, None), dst_layout).load_scalar(fx)
+                        }
+                    },
                 };
                 let dst_ty = fx.clif_type(self.layout().ty).unwrap();
                 transmute_scalar(fx, var, data, dst_ty);
@@ -617,6 +628,37 @@ impl<'tcx> CPlace<'tcx> {
                                 to_ptr.store(fx, val, flags);
                                 return;
                             }
+                            // A 128-bit SIMD value is copied with one vector load
+                            // and one vector store. `emit_small_memory_copy` below
+                            // would split the 16 bytes into two `i64` loads and two
+                            // `i64` stores, and clif bounces every SIMD op
+                            // through such a stack slot, so the difference is paid
+                            // on each operation. Wider vectors (`__m256i` without
+                            // AVX) have no single store, so they keep the memcpy.
+                            BackendRepr::SimdVector { .. }
+                                if dst_layout.size.bytes().is_multiple_of(16)
+                                    && dst_layout.size.bytes() <= 64
+                                    && matches!(
+                                        fx.tcx.sess.target.arch,
+                                        Arch::X86_64 | Arch::AArch64
+                                    ) =>
+                            {
+                                // Copy 16 bytes per instruction. Wider vectors have no
+                                // single load/store on the x64 baseline, and
+                                // `emit_small_memory_copy` would split the copy into
+                                // `i64` pairs; a 32-byte `__m256i` round-trips through
+                                // such a slot on every operation.
+                                let from_addr = from_ptr.get_addr(fx);
+                                let to_addr = to_ptr.get_addr(fx);
+                                let mut offset = 0i32;
+                                while offset < i32::try_from(dst_layout.size.bytes()).unwrap() {
+                                    let val = fx.bcx.ins().load(types::I8X16, flags, from_addr, offset);
+                                    fx.bcx.ins().store(flags, val, to_addr, offset);
+                                    offset += 16;
+                                }
+                                return;
+                            }
+                            BackendRepr::SimdVector { .. } => {}
                             BackendRepr::ScalarPair { a: _, b: _, b_offset } => {
                                 let b_offset = Offset32::new(b_offset.bytes().try_into().unwrap());
                                 let (val1, val2) = from.load_scalar_pair(fx);
@@ -688,7 +730,8 @@ impl<'tcx> CPlace<'tcx> {
         let (base, extra) = match self.inner {
             CPlaceInner::Addr(ptr, extra) => (ptr, extra),
             CPlaceInner::Var(_, _) | CPlaceInner::VarPair(_, _, _) => {
-                bug!("Expected CPlace::Addr, found {:?}", self)
+                // A promoted local (kept in a variable) whose field is taken must live in memory.
+                (self.force_to_stack(fx), None)
             }
         };
 
@@ -792,9 +835,11 @@ impl<'tcx> CPlace<'tcx> {
                 let elem_layout = fx.layout_of(*elem_ty);
                 match self.inner {
                     CPlaceInner::Addr(addr, None) => (elem_layout, addr),
-                    CPlaceInner::Var(_, _)
-                    | CPlaceInner::Addr(_, Some(_))
-                    | CPlaceInner::VarPair(_, _, _) => bug!("Can't index into {self:?}"),
+                    CPlaceInner::Var(_, _) | CPlaceInner::VarPair(_, _, _) => {
+                        // A promoted local whose element is indexed must live in memory.
+                        (elem_layout, self.force_to_stack(fx))
+                    }
+                    CPlaceInner::Addr(_, Some(_)) => bug!("Can't index into {self:?}"),
                 }
             }
             ty::Slice(elem_ty) => (fx.layout_of(*elem_ty), self.to_ptr_unsized().0),
@@ -825,7 +870,7 @@ impl<'tcx> CPlace<'tcx> {
             let (ptr, extra) = self.to_ptr_unsized();
             CValue::by_val_pair(ptr.get_addr(fx), extra, layout)
         } else {
-            CValue::by_val(self.to_ptr().get_addr(fx), layout)
+            CValue::by_val(self.to_ptr(fx).get_addr(fx), layout)
         }
     }
 
